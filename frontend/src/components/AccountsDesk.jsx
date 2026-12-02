@@ -5,7 +5,7 @@ import {
   Landmark, Search, Calendar, FileText, UploadCloud, CheckCircle2, 
   Clock, ExternalLink, Paperclip, ShieldCheck, ArrowRight, X, Building2,
   Filter, CheckSquare, Download, Wallet, AlertCircle, Printer, ChevronDown, ChevronUp,
-  DollarSign, Calculator, AlertOctagon, Repeat, Receipt, Send, User
+  DollarSign, Calculator, AlertOctagon, Repeat, Receipt, Send, User, Layers, Lock
 } from 'lucide-react';
 import { Card, Button, StatusBadge, Input } from './ui/SharedUI';
 // Assets for System PO Rendering
@@ -52,7 +52,7 @@ export default function AccountsDesk({ currentUser }) {
     setLoading(true);
     try {
       const res = await axios.get(`${API_BASE_URL}/accounts/pending-disbursement`);
-      setOrders(res.data);
+      setOrders(Array.isArray(res.data) ? res.data : []);
     } catch (err) {
       console.error("Error fetching Accounts queue", err);
     } finally {
@@ -63,7 +63,7 @@ export default function AccountsDesk({ currentUser }) {
   const fetchPendingClaims = useCallback(async () => {
     try {
       const res = await axios.get(`${API_BASE_URL}/expenses/pending-accounts`);
-      setPendingClaims(res.data);
+      setPendingClaims(Array.isArray(res.data) ? res.data : []);
     } catch (err) {
       console.error("Error fetching site claims in Accounts Desk", err);
     }
@@ -111,9 +111,13 @@ export default function AccountsDesk({ currentUser }) {
     }
   };
 
-  const calculatePayableNow = (termsStr, grandTotal) => {
+  const calculatePayableNow = (termsStr, grandTotal, explicitAdvPct) => {
+    const advNum = parseFloat(explicitAdvPct) || 0;
+    if (advNum > 0 && advNum <= 100) {
+      return (grandTotal * advNum) / 100;
+    }
     if (!termsStr) return grandTotal;
-    const match = termsStr.match(/(\d+)%/);
+    const match = termsStr.match(/(\d+(?:\.\d+)?)\s*%/);
     if (match && match[1]) {
       const pct = parseFloat(match[1]);
       if (!isNaN(pct) && pct > 0 && pct <= 100) {
@@ -173,10 +177,11 @@ export default function AccountsDesk({ currentUser }) {
     
     let defaultUtr = '';
     let defaultRemark = '';
-    let defaultAmount = (po.remaining_balance && po.remaining_balance > 0) 
-      ? po.remaining_balance 
-      : calculatePayableNow(po.payment_terms, po.grand_total);
     const isFirstPayment = !po.disbursed_amount || po.disbursed_amount === 0;
+
+    let defaultAmount = isFirstPayment
+      ? calculatePayableNow(po.payment_terms, po.grand_total, po.advance_percentage)
+      : (po.remaining_balance && po.remaining_balance > 0 ? po.remaining_balance : po.grand_total);
 
     // 🎯 INITIAL DISBURSEMENT MATH: 1st Month Rent + Security Deposit
     if (metrics && isFirstPayment) {
@@ -205,7 +210,7 @@ export default function AccountsDesk({ currentUser }) {
     setAlert(null);
   };
 
-  // 🎯 UPDATED: UTR IS NOW OPTIONAL / TEMPORARY SO ACCOUNTS CAN MARK AS DISBURSED SMOOTHLY
+  // 🎯 UTR IS OPTIONAL / TEMPORARY SO ACCOUNTS CAN MARK AS DISBURSED SMOOTHLY
   const handleDisbursementSubmit = async () => {
     const finalUtr = utrNo.trim() || 'DISBURSED-PENDING-UTR';
     
@@ -248,13 +253,16 @@ export default function AccountsDesk({ currentUser }) {
         if (fullPaymentCleared) setActiveTab('history');
       }, 1500);
     } catch (err) {
-      setAlert({ type: 'error', message: "Failed to submit payment disbursement details." });
+      setAlert({
+        type: 'error',
+        message: err.response?.data?.detail || "Failed to submit payment disbursement details."
+      });
     } finally {
       setSubmitting(false);
     }
   };
 
-  // 🎯 UPDATED: DISBURSE EMPLOYEE OR VENDOR CLAIM (UTR OPTIONAL / TEMPORARY)
+  // 🎯 DISBURSE EMPLOYEE OR VENDOR CLAIM (UTR OPTIONAL / TEMPORARY)
   const handleDisburseClaim = async (claimId, claimNo) => {
     const rawUtr = claimUtrForms[claimId];
     const finalUtr = rawUtr && rawUtr.trim() ? rawUtr.trim() : 'DISBURSED-PENDING-UTR';
@@ -307,11 +315,26 @@ export default function AccountsDesk({ currentUser }) {
     return Array.from(set);
   }, [orders, pendingClaims]);
 
+  const isPendingTabStatus = (status) => [
+    'PI Approved - Sent to Accounts',
+    'Balance Approved - Sent to Accounts',
+    'Balance Pending PM Approval',
+    'Partially Disbursed'
+  ].includes(status);
+
+  const isHistoryTabStatus = (status) => [
+    'Dispatched',
+    'Partially Delivered',
+    'Material Discrepancy Raised',
+    'Delivered - GRN Logged'
+  ].includes(status);
+
   const filteredOrders = useMemo(() => {
     return orders.filter(po => {
       const q = searchQuery.toLowerCase();
       const matchesSearch = 
         (po.po_number || '').toLowerCase().includes(q) ||
+        (po.arc_number || '').toLowerCase().includes(q) ||
         (po.ticket_number || '').toLowerCase().includes(q) ||
         (po.vendor_name || '').toLowerCase().includes(q) ||
         (po.project_code || '').toLowerCase().includes(q) ||
@@ -320,9 +343,9 @@ export default function AccountsDesk({ currentUser }) {
       const matchesProject = projectFilter === 'ALL' || po.project_code === projectFilter;
       const matchesPm = pmFilter === 'ALL' || (po.project_manager || '') === pmFilter;
 
-      const matchesTab = activeTab === 'pending' 
-        ? (po.status === 'PI Approved - Sent to Accounts' || po.status === 'Partially Disbursed')
-        : (po.status === 'Dispatched' || po.status === 'Partially Delivered' || po.status === 'Material Discrepancy Raised' || po.status === 'Delivered - GRN Logged');
+      const matchesTab = activeTab === 'pending'
+        ? isPendingTabStatus(po.status)
+        : isHistoryTabStatus(po.status);
 
       return matchesSearch && matchesProject && matchesPm && matchesTab;
     });
@@ -347,8 +370,8 @@ export default function AccountsDesk({ currentUser }) {
     });
   }, [pendingClaims, searchQuery, projectFilter, pmFilter, resolveProjectName]);
 
-  const pendingCount = useMemo(() => orders.filter(o => o.status === 'PI Approved - Sent to Accounts' || o.status === 'Partially Disbursed').length, [orders]);
-  const completedCount = useMemo(() => orders.filter(o => o.status === 'Dispatched' || o.status === 'Partially Delivered' || o.status === 'Material Discrepancy Raised' || o.status === 'Delivered - GRN Logged').length, [orders]);
+  const pendingCount = useMemo(() => orders.filter(o => isPendingTabStatus(o.status)).length, [orders]);
+  const completedCount = useMemo(() => orders.filter(o => isHistoryTabStatus(o.status)).length, [orders]);
   const claimsCount = useMemo(() => pendingClaims.length, [pendingClaims]);
 
   return (
@@ -426,7 +449,7 @@ export default function AccountsDesk({ currentUser }) {
                     <span className="font-bold text-slate-800">Date: {selectedSystemPo.generated_at}</span>
                   </div>
                   <h1 className="text-base font-black text-slate-950 tracking-wider uppercase text-center mt-2 bg-slate-100 py-1 border-y border-slate-400 relative z-10">
-                    Purchase Order
+                    {selectedSystemPo.arc_number ? `ARC Call-Off (${selectedSystemPo.arc_number})` : 'Purchase Order'}
                   </h1>
                 </div>
 
@@ -485,7 +508,7 @@ export default function AccountsDesk({ currentUser }) {
       <div className="flex flex-col lg:flex-row justify-between items-start lg:items-center border-b border-slate-200 pb-5 gap-4">
         <div>
           <h1 className="text-xl md:text-2xl font-extrabold text-[#2c2a57] tracking-tight">Accounts & Disbursement Desk</h1>
-          <p className="text-xs md:text-sm text-slate-500 font-medium mt-1">Verify Proforma Invoices, execute PO transfers, and disburse PM-approved site expenses.</p>
+          <p className="text-xs md:text-sm text-slate-500 font-medium mt-1">Verify Proforma Invoices, execute PM-approved milestone transfers, and disburse site expenses.</p>
         </div>
         
         <div className="w-full lg:w-auto overflow-x-auto pb-1 lg:pb-0">
@@ -559,7 +582,7 @@ export default function AccountsDesk({ currentUser }) {
             type="text" 
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
-            placeholder={activeTab === 'employee_claims' ? "Search Claim No, Employee, Vendor, or Project..." : "Search PO number, vendor, or project name..."} 
+            placeholder={activeTab === 'employee_claims' ? "Search Claim No, Employee, Vendor, or Project..." : "Search PO number, ARC ref, vendor, or project..."} 
             className="w-full bg-white border border-slate-200 rounded-lg pl-9 pr-4 py-2 text-xs text-slate-800 outline-none focus:border-[#2c2a57] shadow-3xs"
           />
         </div>
@@ -717,17 +740,26 @@ export default function AccountsDesk({ currentUser }) {
             </Card>
           ) : (
             filteredOrders.map((po) => {
-              const isPartiallyPaid = po.status === 'Partially Disbursed';
+              const hasPriorPayment = (po.disbursed_amount || 0) > 0;
+              const isActionablePending = isPendingTabStatus(po.status);
+              const isLockedByPmGate = !!po.requires_pm_balance_gate || po.status === 'Balance Pending PM Approval';
               const isExpanded = !!expandedRows[po.po_number];
               const logs = rowLogs[po.po_number] || [];
-              const paymentLogs = logs.filter(l => l.action_taken.includes("Disbursement") || l.action_taken.includes("Payment"));
+              const paymentLogs = logs.filter(l => l.action_taken.includes("Disbursement") || l.action_taken.includes("Payment") || l.action_taken.includes("Balance"));
               
               const metrics = getLeaseMetrics(po);
               return (
-                <Card key={po.po_number} className={`p-4 space-y-4 bg-white border-slate-200 ${isPartiallyPaid ? 'border-l-4 border-l-amber-500' : ''}`}>
+                <Card key={po.po_number} className={`p-4 space-y-4 bg-white border-slate-200 ${hasPriorPayment && isActionablePending ? 'border-l-4 border-l-amber-500' : ''}`}>
                   <div className="flex justify-between items-start border-b border-slate-100 pb-3 gap-2">
                     <div>
-                      <div className="font-mono font-black text-[#2c2a57] text-sm">{po.po_number}</div>
+                      <div className="flex items-center gap-1.5 flex-wrap">
+                        <span className="font-mono font-black text-[#2c2a57] text-sm">{po.po_number}</span>
+                        {po.arc_number && (
+                          <span className="text-[9px] font-black uppercase bg-emerald-100 text-emerald-800 border border-emerald-200 px-1.5 py-0.5 rounded flex items-center gap-0.5">
+                            <Layers size={9} /> {po.arc_number}
+                          </span>
+                        )}
+                      </div>
                       <div className="text-[10px] text-slate-400 font-mono mt-0.5">{po.ticket_number}</div>
                       <div className="text-xs font-bold text-[#2c2a57] mt-1">
                         {po.project_code} — {po.project_name}
@@ -735,7 +767,7 @@ export default function AccountsDesk({ currentUser }) {
                     </div>
                     <div className="flex flex-col items-end gap-2 shrink-0">
                       <StatusBadge status={po.status} />
-                      {isPartiallyPaid && (
+                      {hasPriorPayment && (
                         <button onClick={() => toggleExpandRow(po.po_number, po.ticket_number)} className="flex items-center gap-1 text-[10px] font-bold text-indigo-600 bg-indigo-50 px-2 py-1 rounded">
                           View Payment Ledger {isExpanded ? <ChevronUp size={12}/> : <ChevronDown size={12}/>}
                         </button>
@@ -767,6 +799,12 @@ export default function AccountsDesk({ currentUser }) {
                           <span className="font-mono font-black text-rose-600 text-sm">₹{(po.remaining_balance || po.grand_total).toLocaleString('en-IN', { minimumFractionDigits: 2 })}</span>
                         </div>
                       )}
+                      {po.balance_due_date && po.remaining_balance > 1 && (
+                        <div className="text-[10px] font-bold text-amber-800 pt-1 flex justify-between">
+                          <span>Milestone Clause Due:</span>
+                          <span className="font-mono">{po.balance_due_date}</span>
+                        </div>
+                      )}
                       
                       {/* RECURRING BILLING INFO (Mobile) */}
                       {metrics && (
@@ -784,15 +822,15 @@ export default function AccountsDesk({ currentUser }) {
                   </div>
 
                   {/* Expanded Payment Ledger Mobile */}
-                  {isExpanded && isPartiallyPaid && (
+                  {isExpanded && hasPriorPayment && (
                     <div className="bg-amber-50/50 p-3 rounded-lg border border-amber-100 space-y-2">
                       <span className="text-[9px] font-black uppercase text-amber-800 tracking-wider">Payment History Audit</span>
                       <div className="space-y-2">
                         {paymentLogs.map((log, idx) => (
                           <div key={idx} className="bg-white p-2 border border-slate-200 rounded text-[10px] space-y-1">
-                            <p className="font-bold text-slate-700">{log.remarks}</p>
+                            <p className="font-bold text-slate-700">{(log.remarks || '').split(' | Proof')[0]}</p>
                             <p className="text-[9px] font-mono text-slate-400">Logged on: {log.timestamp}</p>
-                            {log.remarks.includes('Proof File:') && (
+                            {log.remarks && log.remarks.includes('Proof File:') && (
                               <button onClick={() => handlePreview(log.remarks.split('Proof File: ')[1], `Payment Advice`)} className="mt-1 text-[9px] font-bold text-indigo-600 bg-indigo-50 px-2 py-1 rounded w-max flex items-center gap-1">
                                 <Paperclip size={10} /> View Bank Receipt
                               </button>
@@ -840,7 +878,7 @@ export default function AccountsDesk({ currentUser }) {
                           onClick={() => handlePreview(po.tax_invoice_url, `Tax Invoice #${po.tax_invoice_no}`)} 
                           className="text-[10px] font-bold text-emerald-700 bg-emerald-50 border border-emerald-200 px-2 py-1.5 rounded hover:bg-emerald-100 transition-colors flex items-center justify-between"
                         >
-                          <span className="flex items-center gap-1">🧾 Tax Inv ({po.tax_invoice_no || 'Pending'})</span>
+                          <span className="flex items-center gap-1">🧾 Tax Inv ({po.tax_invoice_no || 'Attached'})</span>
                           <ExternalLink size={10} />
                         </button>
                       ) : (
@@ -851,24 +889,39 @@ export default function AccountsDesk({ currentUser }) {
 
                   {/* ACCOUNTS ACTION LAYER (Mobile) */}
                   <div className="pt-2">
-                    {po.status === 'PI Approved - Sent to Accounts' || po.status === 'Partially Disbursed' ? (
-                      <div className="space-y-2">
-                        {metrics?.isDueSoon && !metrics?.isOffsetPhase && (
-                          <div className="text-[10px] bg-amber-100 text-amber-800 font-bold px-2 py-1 rounded text-center animate-pulse">
-                            ⚠️ Rent Due in {metrics.daysUntilDue} Days
-                          </div>
-                        )}
-                        
-                        {metrics?.isOffsetPhase ? (
-                          <Button variant="danger" onClick={() => openDisbursementModal(po)} className="w-full text-xs py-2 bg-rose-600 hover:bg-rose-700 shadow-3xs flex items-center justify-center gap-1.5">
-                            <AlertOctagon size={14} /> Log Deposit Offset
-                          </Button>
-                        ) : (
-                          <Button variant="primary" onClick={() => openDisbursementModal(po)} className="w-full text-xs py-2 bg-[#0b9c54] hover:bg-emerald-600 shadow-3xs">
-                            {isPartiallyPaid ? "Clear Remaining Balance" : "Process Advance Payment"}
-                          </Button>
-                        )}
-                      </div>
+                    {isActionablePending ? (
+                      isLockedByPmGate ? (
+                        <div className="bg-amber-50 border border-amber-200 rounded-lg p-3 text-center space-y-1">
+                          <span className="text-[11px] font-black text-amber-800 flex items-center justify-center gap-1">
+                            <Lock size={12} /> Awaiting PM Balance Approval
+                          </span>
+                          <span className="text-[10px] text-amber-700 block">
+                            Purchase/PM must approve pending milestone balance before release.
+                          </span>
+                        </div>
+                      ) : (
+                        <div className="space-y-2">
+                          {metrics?.isDueSoon && !metrics?.isOffsetPhase && (
+                            <div className="text-[10px] bg-amber-100 text-amber-800 font-bold px-2 py-1 rounded text-center animate-pulse">
+                              ⚠️ Rent Due in {metrics.daysUntilDue} Days
+                            </div>
+                          )}
+                          
+                          {metrics?.isOffsetPhase ? (
+                            <Button variant="danger" onClick={() => openDisbursementModal(po)} className="w-full text-xs py-2 bg-rose-600 hover:bg-rose-700 shadow-3xs flex items-center justify-center gap-1.5">
+                              <AlertOctagon size={14} /> Log Deposit Offset
+                            </Button>
+                          ) : (
+                            <Button variant="primary" onClick={() => openDisbursementModal(po)} className="w-full text-xs py-2 bg-[#0b9c54] hover:bg-emerald-600 shadow-3xs">
+                              {po.status === 'Balance Approved - Sent to Accounts'
+                                ? "Clear PM-Approved Balance"
+                                : hasPriorPayment
+                                ? "Clear Remaining Balance"
+                                : "Process Payment"}
+                            </Button>
+                          )}
+                        </div>
+                      )
                     ) : (
                       <div className="bg-emerald-50 border border-emerald-100 rounded-lg p-3 text-center space-y-1">
                         <span className="text-[11px] font-bold text-emerald-700 block">UTR: {po.utr_no || 'Pending'}</span>
@@ -896,7 +949,7 @@ export default function AccountsDesk({ currentUser }) {
                   <th className="p-4 text-right w-44">Financial Breakdown</th>
                   <th className="p-4 w-60">Document Vault & Terms</th>
                   <th className="p-4 w-36 text-center">Workflow Status</th>
-                  <th className="p-4 text-center w-40">Accounts Action</th>
+                  <th className="p-4 text-center w-44">Accounts Action</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100 text-xs text-slate-700">
@@ -908,20 +961,27 @@ export default function AccountsDesk({ currentUser }) {
                   </tr>
                 ) : (
                   filteredOrders.map((po) => {
-                    const isPartiallyPaid = po.status === 'Partially Disbursed';
+                    const hasPriorPayment = (po.disbursed_amount || 0) > 0;
+                    const isActionablePending = isPendingTabStatus(po.status);
+                    const isLockedByPmGate = !!po.requires_pm_balance_gate || po.status === 'Balance Pending PM Approval';
                     const isExpanded = !!expandedRows[po.po_number];
                     const logs = rowLogs[po.po_number] || [];
-                    const paymentLogs = logs.filter(l => l.action_taken.includes("Disbursement") || l.action_taken.includes("Payment"));
+                    const paymentLogs = logs.filter(l => l.action_taken.includes("Disbursement") || l.action_taken.includes("Payment") || l.action_taken.includes("Balance"));
                     
                     const metrics = getLeaseMetrics(po);
                     return (
                       <React.Fragment key={po.po_number}>
-                        <tr className={`hover:bg-slate-50/50 transition-colors ${isPartiallyPaid ? 'bg-amber-50/20' : ''} ${isExpanded ? 'bg-indigo-50/20' : ''} ${metrics?.isOffsetPhase ? 'bg-rose-50/20' : ''}`}>
+                        <tr className={`hover:bg-slate-50/50 transition-colors ${hasPriorPayment && isActionablePending ? 'bg-amber-50/20' : ''} ${isExpanded ? 'bg-indigo-50/20' : ''} ${metrics?.isOffsetPhase ? 'bg-rose-50/20' : ''}`}>
                           
                           <td className="p-4 align-top">
                             <div className="font-mono font-black text-[#2c2a57] text-sm">{po.po_number}</div>
+                            {po.arc_number && (
+                              <span className="inline-flex items-center gap-1 text-[9px] font-black uppercase bg-emerald-100 text-emerald-800 border border-emerald-200 px-1.5 py-0.5 rounded mt-0.5">
+                                <Layers size={9} /> {po.arc_number}
+                              </span>
+                            )}
                             <div className="text-[10px] text-slate-400 font-mono mt-0.5">{po.ticket_number}</div>
-                            {isPartiallyPaid && (
+                            {hasPriorPayment && (
                               <button onClick={() => toggleExpandRow(po.po_number, po.ticket_number)} className="mt-2 text-[9px] font-black uppercase flex items-center gap-1 text-amber-600 bg-white border border-amber-200 px-1.5 py-0.5 rounded hover:bg-amber-100">
                                 {isExpanded ? <ChevronUp size={10} /> : <ChevronDown size={10} />} Payment Ledger
                               </button>
@@ -941,7 +1001,7 @@ export default function AccountsDesk({ currentUser }) {
                             <div className="text-[10px] font-mono text-slate-500 truncate mt-0.5">{po.vendor_contact} | {po.vendor_email}</div>
                           </td>
                           
-                          {/* FINANCIAL BREAKDOWN & RECURRING INFO */}
+                          {/* FINANCIAL BREAKDOWN & RECURRING / MILESTONE INFO */}
                           <td className="p-4 text-right font-mono align-top bg-slate-50/30 space-y-1 border-l border-slate-100">
                             <div>
                               <span className="text-[9px] font-bold text-slate-400 uppercase block">Total Value:</span>
@@ -958,6 +1018,11 @@ export default function AccountsDesk({ currentUser }) {
                               <div className="pt-1 border-t border-slate-200/60">
                                 <span className="text-[9px] font-bold text-rose-500 uppercase block">Pending Balance:</span>
                                 <span className="font-black text-rose-600 text-sm">₹{(po.remaining_balance || po.grand_total).toLocaleString('en-IN', { minimumFractionDigits: 2 })}</span>
+                              </div>
+                            )}
+                            {po.balance_due_date && po.remaining_balance > 1 && (
+                              <div className="text-[9px] font-bold text-amber-800 bg-amber-50 border border-amber-200 px-1.5 py-0.5 rounded text-center mt-1">
+                                Clause Due: {po.balance_due_date}
                               </div>
                             )}
                             
@@ -1002,7 +1067,7 @@ export default function AccountsDesk({ currentUser }) {
                               
                               {po.tax_invoice_url ? (
                                 <button onClick={() => handlePreview(po.tax_invoice_url, `Tax Invoice #${po.tax_invoice_no}`)} className="flex items-center justify-between bg-emerald-50/60 border border-emerald-200 px-2 py-1 rounded text-[10px] hover:border-emerald-400 transition-colors shadow-3xs w-full text-left">
-                                  <span className="font-bold text-emerald-800 flex items-center gap-1 truncate max-w-[130px]">🧾 Tax Inv #{po.tax_invoice_no}</span><ExternalLink size={10} className="text-emerald-500 flex-shrink-0" />
+                                  <span className="font-bold text-emerald-800 flex items-center gap-1 truncate max-w-[130px]">🧾 Tax Inv #{po.tax_invoice_no || 'File'}</span><ExternalLink size={10} className="text-emerald-500 flex-shrink-0" />
                                 </button>
                               ) : (
                                 <span className="text-[9px] italic text-slate-400 pl-1 block">Tax Inv Pending</span>
@@ -1014,26 +1079,41 @@ export default function AccountsDesk({ currentUser }) {
                             <StatusBadge status={po.status} />
                           </td>
                           
-                          {/* ACCOUNTS ACTION & ALERTS */}
+                          {/* ACCOUNTS ACTION & PM MILESTONE GATE */}
                           <td className="p-4 text-center align-top border-l border-slate-100">
-                            {po.status === 'PI Approved - Sent to Accounts' || po.status === 'Partially Disbursed' ? (
-                              <div className="space-y-2">
-                                {metrics?.isDueSoon && !metrics?.isOffsetPhase && (
-                                  <div className="text-[9px] uppercase tracking-wider bg-amber-100 text-amber-800 font-bold px-2 py-1 rounded animate-pulse shadow-3xs">
-                                    ⚠️ Rent Due in {metrics.daysUntilDue} Days
-                                  </div>
-                                )}
-                                {metrics?.isOffsetPhase ? (
-                                  <Button variant="danger" onClick={() => openDisbursementModal(po)} className="text-[11px] py-2 px-2 bg-rose-600 hover:bg-rose-700 shadow-3xs w-full font-bold flex flex-col items-center justify-center gap-0.5 h-auto">
-                                    <AlertOctagon size={12} className="mb-0.5" />
-                                    <span>Log Deposit Offset</span>
-                                  </Button>
-                                ) : (
-                                  <Button variant="primary" onClick={() => openDisbursementModal(po)} className="text-[11px] py-2 px-2 bg-[#0b9c54] hover:bg-emerald-600 shadow-3xs w-full font-bold">
-                                    {isPartiallyPaid ? "Pay Monthly / Balance" : "Process Payment"}
-                                  </Button>
-                                )}
-                              </div>
+                            {isActionablePending ? (
+                              isLockedByPmGate ? (
+                                <div className="bg-amber-50 border border-amber-200 rounded-lg p-2.5 text-center space-y-1">
+                                  <span className="text-[10px] font-black text-amber-800 flex items-center justify-center gap-1">
+                                    <Lock size={11} /> PM Gate Locked
+                                  </span>
+                                  <span className="text-[9px] font-semibold text-amber-700 block leading-tight">
+                                    Awaiting PM approval on pending milestone balance
+                                  </span>
+                                </div>
+                              ) : (
+                                <div className="space-y-2">
+                                  {metrics?.isDueSoon && !metrics?.isOffsetPhase && (
+                                    <div className="text-[9px] uppercase tracking-wider bg-amber-100 text-amber-800 font-bold px-2 py-1 rounded animate-pulse shadow-3xs">
+                                      ⚠️ Rent Due in {metrics.daysUntilDue} Days
+                                    </div>
+                                  )}
+                                  {metrics?.isOffsetPhase ? (
+                                    <Button variant="danger" onClick={() => openDisbursementModal(po)} className="text-[11px] py-2 px-2 bg-rose-600 hover:bg-rose-700 shadow-3xs w-full font-bold flex flex-col items-center justify-center gap-0.5 h-auto">
+                                      <AlertOctagon size={12} className="mb-0.5" />
+                                      <span>Log Deposit Offset</span>
+                                    </Button>
+                                  ) : (
+                                    <Button variant="primary" onClick={() => openDisbursementModal(po)} className="text-[11px] py-2 px-2 bg-[#0b9c54] hover:bg-emerald-600 shadow-3xs w-full font-bold">
+                                      {po.status === 'Balance Approved - Sent to Accounts'
+                                        ? "Clear Approved Balance"
+                                        : hasPriorPayment
+                                        ? "Pay Monthly / Balance"
+                                        : "Process Payment"}
+                                    </Button>
+                                  )}
+                                </div>
+                              )
                             ) : (
                               <div className="space-y-1.5 text-center flex flex-col items-center">
                                 <span className="text-[10px] font-bold text-emerald-700 bg-emerald-50 px-2 py-1 rounded-md border border-emerald-200 flex flex-col w-full">
@@ -1054,23 +1134,23 @@ export default function AccountsDesk({ currentUser }) {
                         </tr>
 
                         {/* EXPANDED PAYMENT LEDGER ROW */}
-                        {isExpanded && isPartiallyPaid && (
+                        {isExpanded && hasPriorPayment && (
                           <tr className="bg-amber-50/30 border-b-2 border-slate-200">
                             <td colSpan="7" className="p-4 pl-12 pr-12">
                               <div className="bg-white border border-amber-200 p-4 rounded-xl shadow-3xs">
                                 <div className="flex items-center space-x-2 text-[10px] font-black uppercase text-amber-600 tracking-wider mb-3">
-                                  <Repeat size={14} /> <span>Multi-Payment / Offset Audit Ledger</span>
+                                  <Repeat size={14} /> <span>Multi-Payment / Milestone & Offset Audit Ledger</span>
                                 </div>
                                 <div className="space-y-2">
                                   {paymentLogs.map((log, idx) => (
                                     <div key={idx} className="flex justify-between items-center bg-slate-50 p-2.5 rounded-lg border border-slate-100">
                                       <div className="flex flex-col">
-                                        <span className={`font-bold ${log.remarks.includes('offset') ? 'text-rose-600' : 'text-slate-800'}`}>
-                                          {log.remarks.split(' | ')[0]}
+                                        <span className={`font-bold ${(log.remarks || '').includes('offset') ? 'text-rose-600' : 'text-slate-800'}`}>
+                                          {(log.remarks || '').split(' | ')[0]}
                                         </span>
                                         <span className="text-[9px] font-mono text-slate-400 mt-0.5">Processed by {log.user_name} on {log.timestamp}</span>
                                       </div>
-                                      {log.remarks.includes('Proof File:') && (
+                                      {log.remarks && log.remarks.includes('Proof File:') && (
                                         <button 
                                           onClick={() => handlePreview(log.remarks.split('Proof File: ')[1], `Payment Advice`)} 
                                           className="text-[10px] font-bold text-indigo-600 bg-indigo-50 hover:bg-indigo-100 px-2 py-1 rounded border border-indigo-100 flex items-center gap-1"
@@ -1148,7 +1228,7 @@ export default function AccountsDesk({ currentUser }) {
                     <div>
                       <h4 className="text-indigo-900 font-black text-[11px] uppercase tracking-wider">Initial Payment Auto-Calculation</h4>
                       <p className="text-indigo-700 text-[10px] font-semibold mt-0.5 leading-tight">
-                        Payable amount includes 1st Month Rent (₹{(parseFloat(selectedPo.monthly_rate) || calculatePayableNow(selectedPo.payment_terms, selectedPo.grand_total)).toLocaleString('en-IN')}) + Security Deposit (₹{metrics.deposit.toLocaleString('en-IN')}).
+                        Payable amount includes 1st Month Rent (₹{(parseFloat(selectedPo.monthly_rate) || calculatePayableNow(selectedPo.payment_terms, selectedPo.grand_total, selectedPo.advance_percentage)).toLocaleString('en-IN')}) + Security Deposit (₹{metrics.deposit.toLocaleString('en-IN')}).
                       </p>
                     </div>
                   </div>

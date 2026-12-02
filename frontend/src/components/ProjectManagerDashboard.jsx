@@ -4,7 +4,7 @@ import axios from 'axios';
 import { 
   CheckSquare, ShieldCheck, ThumbsUp, Inbox, Archive, Clock, 
   Award, MessageSquare, AlertTriangle, FileText, ExternalLink, CheckCircle2, X,
-  Receipt, Building2, User, XCircle
+  Receipt, Building2, User, XCircle, Landmark, Wallet, Layers, Calendar
 } from 'lucide-react';
 import { Card, Input, Button, StatusBadge } from './ui/SharedUI';
 
@@ -23,14 +23,14 @@ export default function ProjectManagerDashboard({ currentUser }) {
   const [vendorQuotes, setVendorQuotes] = useState([]);
   const [historyLogs, setHistoryLogs] = useState([]);
   
-  // 🎯 PO / Proforma Invoice Details State
+  // 🎯 PO / Proforma Invoice / Milestone Balance Details State
   const [poDetails, setPoDetails] = useState(null);
   const [previewDoc, setPreviewDoc] = useState(null);
 
   // 🎯 Self-Learning Material Types State
   const [dynamicMaterialTypes, setDynamicMaterialTypes] = useState(['Consumable', 'Asset']);
 
-  // 🎯 NEW: Pending Site Expenses (Employee & Vendor) for PM Approval Gate
+  // 🎯 Pending Site Expenses (Employee & Vendor) for PM Approval Gate
   const [pendingExpenses, setPendingExpenses] = useState([]);
   const [expenseRemarks, setExpenseRemarks] = useState({});
   const [expenseBillableOverrides, setExpenseBillableOverrides] = useState({});
@@ -117,7 +117,9 @@ export default function ProjectManagerDashboard({ currentUser }) {
       setVendorQuotes(quotesRes.data);
       const histRes = await axios.get(`${API_BASE_URL}/requisitions/${ticket.ticket_number}/history`);
       setHistoryLogs(histRes.data);
-      if (ticket.status === 'PI Pending PM Approval') {
+
+      // 🎯 Load PO financial, document & payment history details for both PI and Milestone Balance approvals
+      if (ticket.status === 'PI Pending PM Approval' || ticket.status === 'Balance Pending PM Approval') {
         const poRes = await axios.get(`${API_BASE_URL}/requisitions/${ticket.ticket_number}/po`);
         setPoDetails(poRes.data);
       }
@@ -203,7 +205,29 @@ export default function ProjectManagerDashboard({ currentUser }) {
     }
   };
 
-  // 🎯 NEW: PM APPROVE / REJECT SITE EXPENSE HANDLER
+  // 🎯 UPDATE #2: APPROVE PENDING MILESTONE BALANCE & UNLOCK IN ACCOUNTS DESK
+  const handleApproveMilestoneBalance = async () => {
+    setLoading(true);
+    setAlert(null);
+    try {
+      await axios.put(`${API_BASE_URL}/requisitions/${selectedTicket.ticket_number}/approve-balance`, {
+        user_name: currentUserName,
+        remarks: remarks || "Milestone pending balance, documents, and prior payment history verified by PM. Unlocked for Accounts disbursement."
+      });
+      setAlert({
+        type: 'success',
+        message: "Pending milestone balance approved! Unlocked in Accounts Desk for final payment release."
+      });
+      setSelectedTicket(null);
+      fetchPMQueue();
+    } catch (err) {
+      setAlert({ type: 'error', message: "Failed to process milestone balance approval." });
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  // 🎯 PM APPROVE / REJECT SITE EXPENSE HANDLER
   const handleSiteExpenseDecision = async (expense, decision) => {
     const pmNote = (expenseRemarks[expense.id] || '').trim();
     if (decision === 'Reject' && !pmNote) {
@@ -287,7 +311,7 @@ export default function ProjectManagerDashboard({ currentUser }) {
       <div className="flex flex-col md:flex-row justify-between items-start md:items-center border-b border-slate-200 pb-5 gap-4">
         <div>
           <h1 className="text-xl md:text-2xl font-extrabold text-[#2c2a57] tracking-tight">PM Commercial Clearance</h1>
-          <p className="text-xs md:text-sm text-slate-500 font-medium">Evaluate supplier matrices, verify Proforma Invoices, and approve site employee/vendor expenses</p>
+          <p className="text-xs md:text-sm text-slate-500 font-medium">Evaluate supplier matrices, verify Proforma / Milestone Balance packets, and approve site expenses</p>
         </div>
         <div className="flex flex-wrap gap-1.5 bg-slate-100 p-1 rounded-xl border border-slate-200 w-full md:w-auto">
           <Button variant={activeTab === 'queue' ? 'primary' : 'ghost'} onClick={() => { setActiveTab('queue'); setSelectedTicket(null); }} className="text-xs py-1.5 flex-1 md:flex-none flex items-center justify-center gap-1.5 whitespace-nowrap">
@@ -311,7 +335,7 @@ export default function ProjectManagerDashboard({ currentUser }) {
         </div>
       )}
 
-      {/* VIEW 1: COMMERCIAL / PI APPROVAL QUEUE */}
+      {/* VIEW 1: COMMERCIAL / PI / MILESTONE BALANCE APPROVAL QUEUE */}
       {activeTab === 'queue' && (
         <div className="grid grid-cols-1 xl:grid-cols-12 gap-6 max-w-[1500px]">
           
@@ -321,16 +345,27 @@ export default function ProjectManagerDashboard({ currentUser }) {
             {tickets.length === 0 ? (
               <Card className="p-6 text-center text-slate-400 border-dashed border-2 bg-white text-sm">Clear queue. No sites waiting for PM operational sign-off.</Card>
             ) : (
-              tickets.map(t => (
-                <div key={t.ticket_number} onClick={() => openTicket(t)} className={`p-4 rounded-xl border cursor-pointer transition-all ${selectedTicket?.ticket_number === t.ticket_number ? 'bg-indigo-50/40 border-[#2c2a57] shadow-xs' : 'bg-white border-slate-200 hover:border-slate-300'}`}>
-                  <div className="flex justify-between items-center mb-1">
-                    <span className="font-mono text-[#2c2a57] font-black text-sm">{t.ticket_number}</span>
-                    <StatusBadge status={t.status} />
+              tickets.map(t => {
+                const isBalanceGate = t.status === 'Balance Pending PM Approval';
+                return (
+                  <div
+                    key={t.ticket_number}
+                    onClick={() => openTicket(t)}
+                    className={`p-4 rounded-xl border cursor-pointer transition-all ${
+                      selectedTicket?.ticket_number === t.ticket_number
+                        ? 'bg-indigo-50/40 border-[#2c2a57] shadow-xs'
+                        : 'bg-white border-slate-200 hover:border-slate-300'
+                    } ${isBalanceGate ? 'border-l-4 border-l-amber-500' : ''}`}
+                  >
+                    <div className="flex justify-between items-center mb-1 gap-2">
+                      <span className="font-mono text-[#2c2a57] font-black text-sm">{t.ticket_number}</span>
+                      <StatusBadge status={t.status} />
+                    </div>
+                    <p className="text-xs font-semibold text-slate-600 truncate">{t.project_name}</p>
+                    <p className="text-[9px] text-slate-400 font-mono mt-1">Project Code: {t.project_code}</p>
                   </div>
-                  <p className="text-xs font-semibold text-slate-600 truncate">{t.project_name}</p>
-                  <p className="text-[9px] text-slate-400 font-mono mt-1">Project Code: {t.project_code}</p>
-                </div>
-              ))
+                );
+              })
             )}
           </div>
 
@@ -344,24 +379,197 @@ export default function ProjectManagerDashboard({ currentUser }) {
                     </div>
                     <div>
                       <h3 className="font-bold text-[#2c2a57] text-sm uppercase tracking-wider">
-                        {selectedTicket.status === 'PI Pending PM Approval' ? 'Proforma Invoice Financial Sign-Off' : 'PM Commercial Valuation & Billing Checks'}
+                        {selectedTicket.status === 'Balance Pending PM Approval'
+                          ? 'Milestone Pending Balance & Payment History Sign-Off'
+                          : selectedTicket.status === 'PI Pending PM Approval'
+                          ? 'Proforma Invoice Financial Sign-Off'
+                          : 'PM Commercial Valuation & Billing Checks'}
                       </h3>
-                      <p className="text-xs text-slate-500 font-mono mt-0.5">{selectedTicket.ticket_number} • {selectedTicket.project_name}</p>
+                      <p className="text-xs text-slate-500 font-mono mt-0.5">
+                        {selectedTicket.ticket_number} • {selectedTicket.project_code} — {selectedTicket.project_name}
+                      </p>
                     </div>
                   </div>
                 </Card>
 
                 {/* ======================================================== */}
-                {/* 🎯 MODE A: PROFORMA INVOICE (PI) PM APPROVAL CARD         */}
+                {/* 🎯 MODE A1: MILESTONE PENDING BALANCE PM APPROVAL CARD   */}
                 {/* ======================================================== */}
-                {selectedTicket.status === 'PI Pending PM Approval' ? (
+                {selectedTicket.status === 'Balance Pending PM Approval' ? (
+                  <Card className="p-6 space-y-6 bg-white border-amber-200 shadow-sm border-t-4 border-t-amber-500">
+                    <div className="border-b border-slate-200 pb-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                      <div>
+                        <span className="text-[10px] font-black uppercase tracking-widest text-amber-800 bg-amber-100 border border-amber-200 px-2.5 py-1 rounded">
+                          Action Required: Approve Pending Milestone Balance
+                        </span>
+                        <h3 className="text-base font-extrabold text-[#2c2a57] mt-2 flex items-center gap-2 flex-wrap">
+                          <span>PO {poDetails?.po_number || 'N/A'} — Remaining Balance Release</span>
+                          {poDetails?.arc_number && (
+                            <span className="text-[10px] font-black uppercase bg-emerald-100 text-emerald-800 px-2 py-0.5 rounded flex items-center gap-1">
+                              <Layers size={11} /> {poDetails.arc_number}
+                            </span>
+                          )}
+                        </h3>
+                        <p className="text-xs text-slate-500 mt-0.5">
+                          Verify prior advance payment history, payment terms deadline, and attached documents. Accounts cannot disburse the remaining balance until you approve.
+                        </p>
+                      </div>
+                      {poDetails?.balance_due_date && (
+                        <div className="bg-rose-50 border border-rose-200 px-3.5 py-2 rounded-xl text-left sm:text-right shrink-0">
+                          <span className="text-[9px] font-bold uppercase text-rose-500 block">Clause Due Date</span>
+                          <span className="font-mono font-black text-rose-700 text-sm flex items-center sm:justify-end gap-1 mt-0.5">
+                            <Calendar size={13} /> {poDetails.balance_due_date}
+                          </span>
+                        </div>
+                      )}
+                    </div>
+
+                    {/* FINANCIAL SUMMARY STRIP */}
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+                      <div className="bg-slate-50 p-4 rounded-xl border border-slate-200">
+                        <span className="text-[10px] font-bold text-slate-400 uppercase block">Total PO Value</span>
+                        <span className="font-mono font-black text-slate-900 text-lg mt-0.5 block">
+                          ₹{Number(poDetails?.grand_total || 0).toLocaleString('en-IN', { minimumFractionDigits: 2 })}
+                        </span>
+                        <span className="text-[10px] font-semibold text-indigo-600 mt-1 block">
+                          Terms: {poDetails?.invoice_duration || 'Milestone Split Terms'}
+                        </span>
+                      </div>
+
+                      <div className="bg-emerald-50/60 p-4 rounded-xl border border-emerald-200">
+                        <span className="text-[10px] font-bold text-emerald-700 uppercase block">Already Paid (Advance)</span>
+                        <span className="font-mono font-black text-emerald-800 text-lg mt-0.5 block">
+                          ₹{Number(poDetails?.disbursed_amount || 0).toLocaleString('en-IN', { minimumFractionDigits: 2 })}
+                        </span>
+                        <span className="text-[10px] font-mono text-emerald-700 mt-1 block truncate">
+                          UTR: {poDetails?.utr_no || 'Recorded'} ({poDetails?.payment_date || 'N/A'})
+                        </span>
+                      </div>
+
+                      <div className="bg-amber-50/70 p-4 rounded-xl border border-amber-300">
+                        <span className="text-[10px] font-bold text-amber-800 uppercase block">Pending Balance Requested</span>
+                        <span className="font-mono font-black text-rose-600 text-lg mt-0.5 block">
+                          ₹{Number(poDetails?.remaining_balance || 0).toLocaleString('en-IN', { minimumFractionDigits: 2 })}
+                        </span>
+                        <span className="text-[10px] font-bold text-amber-800 mt-1 block">
+                          Unlocks in Accounts upon Approval
+                        </span>
+                      </div>
+                    </div>
+
+                    {/* PURCHASE ESCALATION NOTES & LINE ITEMS */}
+                    {poDetails?.balance_remarks && (
+                      <div className="bg-indigo-50/50 border border-indigo-200 p-3.5 rounded-xl text-xs">
+                        <span className="text-[10px] font-black uppercase text-indigo-600 block mb-1">Purchase Department Packet Notes:</span>
+                        <p className="font-semibold text-slate-800">{poDetails.balance_remarks}</p>
+                      </div>
+                    )}
+
+                    {/* COMPLETE DOCUMENT & PAYMENT PROOF VAULT */}
+                    <div className="space-y-2">
+                      <span className="text-[10px] font-black uppercase text-slate-400 tracking-widest block">
+                        Attached Contract, Invoice & Prior Payment Proofs
+                      </span>
+                      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+                        {poDetails?.signed_po_url && (
+                          <button
+                            type="button"
+                            onClick={() => handlePreviewFile(poDetails.signed_po_url, `Signed PO — ${poDetails.po_number}`)}
+                            className="p-3 bg-white hover:bg-indigo-50 border border-indigo-200 rounded-xl flex items-center justify-between text-xs font-bold text-indigo-700 transition-colors cursor-pointer"
+                          >
+                            <span className="flex items-center gap-1.5"><FileText size={15} /> Signed PO</span>
+                            <ExternalLink size={13} />
+                          </button>
+                        )}
+                        {poDetails?.proforma_invoice_url && (
+                          <button
+                            type="button"
+                            onClick={() => handlePreviewFile(poDetails.proforma_invoice_url, `Proforma Inv #${poDetails.invoice_no || ''}`)}
+                            className="p-3 bg-white hover:bg-amber-50 border border-amber-200 rounded-xl flex items-center justify-between text-xs font-bold text-amber-800 transition-colors cursor-pointer"
+                          >
+                            <span className="flex items-center gap-1.5"><FileText size={15} /> Proforma Inv</span>
+                            <ExternalLink size={13} />
+                          </button>
+                        )}
+                        {poDetails?.payment_advice_url && (
+                          <button
+                            type="button"
+                            onClick={() => handlePreviewFile(poDetails.payment_advice_url, `Advance Bank Advice — ${poDetails.utr_no || ''}`)}
+                            className="p-3 bg-white hover:bg-emerald-50 border border-emerald-200 rounded-xl flex items-center justify-between text-xs font-bold text-emerald-700 transition-colors cursor-pointer"
+                          >
+                            <span className="flex items-center gap-1.5"><Wallet size={15} /> Advance Receipt</span>
+                            <ExternalLink size={13} />
+                          </button>
+                        )}
+                        {poDetails?.tax_invoice_url && (
+                          <button
+                            type="button"
+                            onClick={() => handlePreviewFile(poDetails.tax_invoice_url, `Final / Balance Invoice #${poDetails.tax_invoice_no || ''}`)}
+                            className="p-3 bg-white hover:bg-cyan-50 border border-cyan-200 rounded-xl flex items-center justify-between text-xs font-bold text-cyan-800 transition-colors cursor-pointer"
+                          >
+                            <span className="flex items-center gap-1.5"><Receipt size={15} /> Balance / Tax Inv</span>
+                            <ExternalLink size={13} />
+                          </button>
+                        )}
+                      </div>
+                    </div>
+
+                    {/* PRIOR PAYMENT & AUDIT HISTORY */}
+                    <div className="bg-slate-50 p-4 rounded-xl border border-slate-200 space-y-2">
+                      <span className="text-[10px] font-black uppercase text-slate-500 tracking-wider flex items-center gap-1.5">
+                        <Landmark size={13} className="text-[#2c2a57]" /> Prior Payment & Escalation Trail
+                      </span>
+                      <div className="space-y-2 max-h-44 overflow-y-auto pr-1 custom-scrollbar">
+                        {historyLogs
+                          .filter(l => l.action_taken.includes("Disbursement") || l.action_taken.includes("Balance") || l.action_taken.includes("Invoice"))
+                          .map((log, idx) => (
+                            <div key={idx} className="bg-white p-2.5 rounded-lg border border-slate-200 text-xs">
+                              <div className="flex justify-between text-[10px] font-bold text-slate-500 mb-0.5">
+                                <span className="text-[#2c2a57]">{log.action_taken} ({log.user_name})</span>
+                                <span className="font-mono">{log.timestamp}</span>
+                              </div>
+                              <p className="text-slate-700 font-medium">{(log.remarks || '').split(' | Proof')[0]}</p>
+                            </div>
+                          ))}
+                      </div>
+                    </div>
+
+                    {/* PM DECISION CONTROLS */}
+                    <div className="pt-4 border-t border-slate-200 space-y-4">
+                      <Input 
+                        label="PM Balance Clearance Instructions (Sent to Accounts)" 
+                        value={remarks} 
+                        onChange={e => setRemarks(e.target.value)} 
+                        placeholder="e.g. Verified 50% advance payment history and commercial terms. Approved to release remaining 50% balance..." 
+                      />
+                      
+                      <div className="flex flex-col sm:flex-row justify-end gap-3">
+                        <Button variant="danger" onClick={() => handleCommercialAuthorization("Raise Query")} disabled={loading} className="text-xs py-2">
+                          <span>Hold / Flag Query</span>
+                        </Button>
+                        <Button variant="success" onClick={handleApproveMilestoneBalance} disabled={loading} className="text-xs py-2 shadow-sm bg-[#0b9c54] hover:bg-emerald-600">
+                          <CheckCircle2 size={16} /> <span>Approve Balance & Unlock in Accounts</span>
+                        </Button>
+                      </div>
+                    </div>
+                  </Card>
+
+                ) : selectedTicket.status === 'PI Pending PM Approval' ? (
+                  /* ======================================================== */
+                  /* 🎯 MODE A2: PROFORMA INVOICE (PI) PM APPROVAL CARD       */
+                  /* ======================================================== */
                   <Card className="p-6 space-y-6 bg-white border-slate-200 shadow-sm">
                     <div className="border-b border-slate-200 pb-4">
                       <span className="text-[10px] font-black uppercase tracking-widest text-indigo-600 bg-indigo-50 px-2 py-1 rounded">
                         Action Required: Verify Vendor Proforma Invoice
                       </span>
-                      <h3 className="text-base font-extrabold text-[#2c2a57] mt-2">
-                        Vendor Proforma Invoice Clearance Stage
+                      <h3 className="text-base font-extrabold text-[#2c2a57] mt-2 flex items-center gap-2">
+                        <span>Vendor Proforma Invoice Clearance Stage</span>
+                        {poDetails?.arc_number && (
+                          <span className="text-[10px] font-black uppercase bg-emerald-100 text-emerald-800 px-2 py-0.5 rounded">
+                            {poDetails.arc_number}
+                          </span>
+                        )}
                       </h3>
                       <p className="text-xs text-slate-500 mt-0.5">
                         Review the vendor's submitted invoice parameters and attached PDF before dispatching to the Accounts team for payment release.
@@ -378,11 +586,11 @@ export default function ProjectManagerDashboard({ currentUser }) {
                         <span className="font-mono font-bold text-slate-700">{poDetails?.invoice_date || 'N/A'}</span>
                       </div>
                       <div>
-                        <span className="text-[10px] font-bold text-slate-400 uppercase block">Tenure / Duration:</span>
+                        <span className="text-[10px] font-bold text-slate-400 uppercase block">Payment Terms:</span>
                         <span className="font-bold text-slate-700">{poDetails?.invoice_duration || '-'}</span>
                       </div>
                       <div>
-                        <span className="text-[10px] font-bold text-slate-400 uppercase block">Purchase Remarks / Terms:</span>
+                        <span className="text-[10px] font-bold text-slate-400 uppercase block">Purchase Remarks:</span>
                         <span className="font-medium text-slate-700">{poDetails?.invoice_remark || 'None'}</span>
                       </div>
                     </div>
@@ -391,7 +599,7 @@ export default function ProjectManagerDashboard({ currentUser }) {
                       <div className="flex items-center space-x-3">
                         <FileText size={24} className="text-indigo-600 shrink-0" />
                         <div>
-                          <p className="text-xs font-bold text-[#2c2a57]">Vendor Proforma Invoice Document</p>
+                          <p className="text-xs font-bold text-[#2c2a57]">Vendor Proforma / Call-Off Invoice Document</p>
                           <p className="text-[10px] text-slate-500 font-mono">
                             {poDetails?.proforma_invoice_url ? poDetails.proforma_invoice_url.split('/').pop() : 'No file attached'}
                           </p>
@@ -502,6 +710,11 @@ export default function ProjectManagerDashboard({ currentUser }) {
                                         Bid {bIdx + 1} {isChosen && '• SELECTED'}
                                       </span>
                                       <span className="text-xs font-bold text-slate-800 truncate block">{bid.vendor_name}</span>
+                                      {bid.payment_terms && (
+                                        <span className="text-[9px] font-bold text-indigo-700 bg-indigo-50 border border-indigo-100 px-1.5 py-0.5 rounded inline-block mt-1">
+                                          Terms: {bid.payment_terms}
+                                        </span>
+                                      )}
                                       {bid.special_terms && <span className="text-[9px] font-medium text-slate-500 italic block mt-1 line-clamp-2">Clauses: {bid.special_terms}</span>}
                                       
                                       {bid.quality_remarks && (
@@ -557,7 +770,7 @@ export default function ProjectManagerDashboard({ currentUser }) {
               <div className="h-64 border border-dashed border-slate-300 rounded-xl bg-white flex flex-col items-center justify-center text-slate-400 text-sm p-6 text-center">
                 <span className="text-3xl mb-2">🏢</span>
                 <h3 className="text-sm font-bold text-[#2c2a57] uppercase tracking-wider">PM Review Stream Idle</h3>
-                <p className="max-w-xs mt-1 text-xs text-slate-500">Select a project's materials folder to evaluate associated supplier cost matrices or approve Proforma Invoices.</p>
+                <p className="max-w-xs mt-1 text-xs text-slate-500">Select a project's materials folder to evaluate supplier cost matrices, approve Proforma Invoices, or clear Milestone Balances.</p>
               </div>
             )}
           </div>

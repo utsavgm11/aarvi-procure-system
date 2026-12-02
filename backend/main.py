@@ -3,6 +3,7 @@ import logging
 import os
 import shutil
 import io
+import re
 from typing import List, Optional, Union
 from datetime import date, datetime, timedelta
 from pydantic import BaseModel
@@ -29,7 +30,7 @@ from docx.enum.table import WD_TABLE_ALIGNMENT
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("AarviProcure")
 
-app = FastAPI(title="Aarvi Encon - Workflow ERP Engine", version="3.2.0")
+app = FastAPI(title="Aarvi Encon - Workflow ERP Engine", version="3.3.0")
 
 # 🎯 Configure Cloudinary securely
 cloudinary.config(
@@ -57,26 +58,99 @@ app.add_middleware(
 def get_ist_time():
     return datetime.utcnow() + timedelta(hours=5, minutes=30)
 
-# 🎯 SAFE SCHEMA MIGRATION FOR EXPENSE_CLAIMS (Runs on Startup)
-def ensure_expense_claim_columns():
-    """Safely adds Update #1 columns to expense_claims if not yet migrated in DB."""
+# ===================================================================
+# 🎯 SAFE SCHEMA AUTO-MIGRATION (Update #1 + Update #2 Tables/Columns)
+# ===================================================================
+def ensure_system_schema():
+    """Safely creates ARC tables and adds Update #1 & #2 columns without breaking existing data."""
     db = SessionLocal()
     try:
-        table_name = getattr(models.ExpenseClaim, "__tablename__", "expense_claims")
-        alter_statements = [
-            f"ALTER TABLE {table_name} ADD COLUMN IF NOT EXISTS expense_type VARCHAR(50) DEFAULT 'Employee'",
-            f"ALTER TABLE {table_name} ADD COLUMN IF NOT EXISTS project_name VARCHAR(255)",
-            f"ALTER TABLE {table_name} ADD COLUMN IF NOT EXISTS assigned_pm_id INTEGER",
-            f"ALTER TABLE {table_name} ADD COLUMN IF NOT EXISTS project_manager_name VARCHAR(255)",
-            f"ALTER TABLE {table_name} ADD COLUMN IF NOT EXISTS vendor_name VARCHAR(255)",
-            f"ALTER TABLE {table_name} ADD COLUMN IF NOT EXISTS vendor_invoice_no VARCHAR(255)",
-            f"ALTER TABLE {table_name} ADD COLUMN IF NOT EXISTS remarks TEXT",
-            f"ALTER TABLE {table_name} ADD COLUMN IF NOT EXISTS pm_remarks TEXT",
-            f"ALTER TABLE {table_name} ADD COLUMN IF NOT EXISTS pm_approved_at TIMESTAMP",
-            f"ALTER TABLE {table_name} ADD COLUMN IF NOT EXISTS submitted_by_id INTEGER",
-            f"ALTER TABLE {table_name} ADD COLUMN IF NOT EXISTS submitted_by_name VARCHAR(255)"
+        exp_table = getattr(models.ExpenseClaim, "__tablename__", "expense_claims")
+        quote_table = getattr(models.Quotation, "__tablename__", "quotations")
+        po_table = getattr(models.PurchaseOrder, "__tablename__", "purchase_orders")
+
+        ddl_statements = [
+            # Update #1: ExpenseClaim columns
+            f"ALTER TABLE {exp_table} ADD COLUMN IF NOT EXISTS expense_type VARCHAR(50) DEFAULT 'Employee'",
+            f"ALTER TABLE {exp_table} ADD COLUMN IF NOT EXISTS project_name VARCHAR(255)",
+            f"ALTER TABLE {exp_table} ADD COLUMN IF NOT EXISTS assigned_pm_id INTEGER",
+            f"ALTER TABLE {exp_table} ADD COLUMN IF NOT EXISTS project_manager_name VARCHAR(255)",
+            f"ALTER TABLE {exp_table} ADD COLUMN IF NOT EXISTS vendor_name VARCHAR(255)",
+            f"ALTER TABLE {exp_table} ADD COLUMN IF NOT EXISTS vendor_invoice_no VARCHAR(255)",
+            f"ALTER TABLE {exp_table} ADD COLUMN IF NOT EXISTS remarks TEXT",
+            f"ALTER TABLE {exp_table} ADD COLUMN IF NOT EXISTS pm_remarks TEXT",
+            f"ALTER TABLE {exp_table} ADD COLUMN IF NOT EXISTS pm_approved_at TIMESTAMP",
+            f"ALTER TABLE {exp_table} ADD COLUMN IF NOT EXISTS submitted_by_id INTEGER",
+            f"ALTER TABLE {exp_table} ADD COLUMN IF NOT EXISTS submitted_by_name VARCHAR(255)",
+
+            # Update #2: Quotation milestone & ARC link columns
+            f"ALTER TABLE {quote_table} ADD COLUMN IF NOT EXISTS advance_percentage FLOAT DEFAULT 0.0",
+            f"ALTER TABLE {quote_table} ADD COLUMN IF NOT EXISTS balance_due_days INTEGER DEFAULT 0",
+            f"ALTER TABLE {quote_table} ADD COLUMN IF NOT EXISTS arc_id INTEGER",
+            f"ALTER TABLE {quote_table} ADD COLUMN IF NOT EXISTS arc_number VARCHAR(100)",
+
+            # Update #2: PurchaseOrder ARC & Milestone Balance PM Gate columns
+            f"ALTER TABLE {po_table} ADD COLUMN IF NOT EXISTS arc_id INTEGER",
+            f"ALTER TABLE {po_table} ADD COLUMN IF NOT EXISTS arc_number VARCHAR(100)",
+            f"ALTER TABLE {po_table} ADD COLUMN IF NOT EXISTS advance_percentage FLOAT DEFAULT 0.0",
+            f"ALTER TABLE {po_table} ADD COLUMN IF NOT EXISTS balance_due_days INTEGER DEFAULT 0",
+            f"ALTER TABLE {po_table} ADD COLUMN IF NOT EXISTS balance_due_date VARCHAR(50)",
+            f"ALTER TABLE {po_table} ADD COLUMN IF NOT EXISTS balance_pm_status VARCHAR(50) DEFAULT 'NONE'",
+            f"ALTER TABLE {po_table} ADD COLUMN IF NOT EXISTS balance_invoice_url TEXT",
+            f"ALTER TABLE {po_table} ADD COLUMN IF NOT EXISTS balance_remarks TEXT",
+
+            # Update #2: Annual Rate Contracts (ARC) Master Table
+            """
+            CREATE TABLE IF NOT EXISTS rate_contracts (
+                id SERIAL PRIMARY KEY,
+                arc_number VARCHAR(100) UNIQUE NOT NULL,
+                vendor_name VARCHAR(255) NOT NULL,
+                vendor_address TEXT,
+                vendor_contact VARCHAR(100),
+                vendor_email VARCHAR(255),
+                product_description TEXT NOT NULL,
+                make_brand VARCHAR(255),
+                unit_price NUMERIC(12, 2) NOT NULL,
+                gst_percentage NUMERIC(5, 2) DEFAULT 18.0,
+                total_quantity INTEGER NOT NULL,
+                remaining_quantity INTEGER NOT NULL,
+                valid_from VARCHAR(50),
+                valid_until VARCHAR(50),
+                payment_terms TEXT,
+                advance_percentage FLOAT DEFAULT 0.0,
+                balance_due_days INTEGER DEFAULT 0,
+                contract_file_url TEXT,
+                remarks TEXT,
+                is_active BOOLEAN DEFAULT TRUE,
+                created_by VARCHAR(255),
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+            """,
+
+            # Update #2: ARC Drawdown Ledger Table
+            """
+            CREATE TABLE IF NOT EXISTS rate_contract_drawdowns (
+                id SERIAL PRIMARY KEY,
+                arc_id INTEGER NOT NULL,
+                arc_number VARCHAR(100) NOT NULL,
+                ticket_number VARCHAR(100) NOT NULL,
+                po_number VARCHAR(100),
+                project_code VARCHAR(100),
+                project_name VARCHAR(255),
+                item_index INTEGER,
+                quantity_drawn INTEGER NOT NULL,
+                balance_after INTEGER NOT NULL,
+                invoice_no VARCHAR(100),
+                invoice_date VARCHAR(50),
+                invoice_url TEXT,
+                remarks TEXT,
+                created_by VARCHAR(255),
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+            """
         ]
-        for stmt in alter_statements:
+
+        for stmt in ddl_statements:
             try:
                 db.execute(text(stmt))
                 db.commit()
@@ -87,6 +161,45 @@ def ensure_expense_claim_columns():
     finally:
         db.close()
 
+# Helper to parse advance % and balance days even from free-text payment_terms
+def extract_milestone_terms(payment_terms_str: str, explicit_adv: float = 0.0, explicit_days: int = 0):
+    adv = float(explicit_adv or 0.0)
+    days = int(explicit_days or 0)
+    txt = str(payment_terms_str or "")
+
+    if adv <= 0 and txt:
+        pct_match = re.search(r"(\d+(?:\.\d+)?)\s*%\s*(?:advance|adv)", txt, re.IGNORECASE)
+        if pct_match:
+            adv = float(pct_match.group(1))
+
+    if days <= 0 and txt:
+        day_match = re.search(r"within\s*(\d+)\s*days|(\d+)\s*days", txt, re.IGNORECASE)
+        if day_match:
+            days = int(day_match.group(1) or day_match.group(2))
+        elif re.search(r"1\s*month", txt, re.IGNORECASE):
+            days = 30
+
+    return adv, days
+
+# Helper to read Update #2 PurchaseOrder extra columns safely via SQL
+def get_po_extended_meta(db: Session, po_number: str) -> dict:
+    if not po_number:
+        return {}
+    try:
+        po_table = getattr(models.PurchaseOrder, "__tablename__", "purchase_orders")
+        row = db.execute(
+            text(
+                f"SELECT arc_id, arc_number, advance_percentage, balance_due_days, "
+                f"balance_due_date, balance_pm_status, balance_invoice_url, balance_remarks "
+                f"FROM {po_table} WHERE po_number = :pno"
+            ),
+            {"pno": po_number}
+        ).mappings().first()
+        return dict(row) if row else {}
+    except Exception:
+        db.rollback()
+        return {}
+
 # Helper to resolve project_name & PM info even for older ExpenseClaim rows
 def resolve_expense_metadata(db: Session, claim):
     p_code = getattr(claim, "project_code", "") or ""
@@ -94,7 +207,6 @@ def resolve_expense_metadata(db: Session, claim):
     pm_id = getattr(claim, "assigned_pm_id", None)
     pm_name = getattr(claim, "project_manager_name", None)
 
-    # Fallback: read from database columns directly via raw SQL if models.py hasn't added attributes yet
     if p_name is None and not hasattr(models.ExpenseClaim, "project_name"):
         try:
             table_name = getattr(models.ExpenseClaim, "__tablename__", "expense_claims")
@@ -120,7 +232,6 @@ def resolve_expense_metadata(db: Session, claim):
         except Exception:
             db.rollback()
 
-    # Fallback lookup from MaterialTicket if project_name or PM is blank
     if (not p_name or not pm_name) and p_code:
         ref_ticket = db.query(models.MaterialTicket).filter(
             models.MaterialTicket.project_code == p_code
@@ -234,6 +345,8 @@ class QuotationRowItem(BaseModel):
     freight_charges: Optional[float] = None
     time_of_delivery: Optional[str] = None
     payment_terms: Optional[str] = None
+    advance_percentage: Optional[float] = 0.0
+    balance_due_days: Optional[int] = 0
     contract_start_date: Optional[date] = None
     contract_end_date: Optional[date] = None
     file_url: Optional[str] = None
@@ -304,7 +417,6 @@ def get_registered_projects(db: Session = Depends(get_db)):
         if code and name and code not in proj_map:
             proj_map[code] = name
 
-    # Also include any projects registered via ExpenseClaim
     if hasattr(models.ExpenseClaim, "project_name"):
         exp_projects = db.query(
             models.ExpenseClaim.project_code,
@@ -562,7 +674,6 @@ def dual_sign_approve(
             
     remarks_text = f"List Approved & Locked by {payload.user_role}."
     
-    # 🎯 Sequential Routing Logic: Enforce Site Manager -> Project Manager sequence
     if payload.user_role == "Site Manager":
         ticket.status = "Pending PM Vetting"
         remarks_text += " Site Manager approved. Routed to Project Manager for final technical vetting."
@@ -597,7 +708,6 @@ def dual_sign_approve(
     ))
     db.commit()
     
-    # 🎯 Dispatch Emails based on the sequential status
     if ticket.status == "Pending PM Vetting":
         pm = db.query(models.User).filter(models.User.id == ticket.assigned_project_manager_id).first()
         if pm and pm.email:
@@ -674,8 +784,15 @@ def attach_vendor_quotations(
         
     highest_landed_total = 0.0
     any_unit_price_exceeds_2_5l = False 
+    created_quotes = []
     
     for quote in payload.quotations:
+        adv_pct, bal_days = extract_milestone_terms(
+            quote.payment_terms,
+            quote.advance_percentage or 0.0,
+            quote.balance_due_days or 0
+        )
+
         db_quote = models.Quotation(
             ticket_number=ticket_number,
             item_index=quote.item_index,
@@ -711,7 +828,13 @@ def attach_vendor_quotations(
             security_deposit_amount=getattr(quote, 'security_deposit_amount', 0.0),
             billing_trigger_date=getattr(quote, 'billing_trigger_date', 5)
         )
+        if hasattr(db_quote, "advance_percentage"):
+            db_quote.advance_percentage = adv_pct
+        if hasattr(db_quote, "balance_due_days"):
+            db_quote.balance_due_days = bal_days
+
         db.add(db_quote)
+        created_quotes.append((db_quote, adv_pct, bal_days))
         
         single_unit_price = float(quote.unit_price or 0.0)
         if single_unit_price > 250000:
@@ -781,7 +904,412 @@ def attach_vendor_quotations(
         remarks=routing_msg
     ))
     db.commit()
+
+    # Persist advance_percentage and balance_due_days via raw SQL if models.py hasn't added attributes yet
+    try:
+        quote_table = getattr(models.Quotation, "__tablename__", "quotations")
+        for q_obj, adv_pct, bal_days in created_quotes:
+            db.refresh(q_obj)
+            db.execute(
+                text(f"UPDATE {quote_table} SET advance_percentage = :adv, balance_due_days = :bday WHERE id = :qid"),
+                {"adv": adv_pct, "bday": bal_days, "qid": q_obj.id}
+            )
+        db.commit()
+    except Exception:
+        db.rollback()
+
     return {"ticket_number": ticket_number, "status": ticket.status}
+
+# =====================================================================
+# 🎯 UPDATE #2A: ANNUAL RATE CONTRACTS (ARC VAULT & OPTION A DRAWDOWN)
+# =====================================================================
+@app.get("/api/arc-contracts", response_model=List[dict])
+def get_all_arc_contracts(db: Session = Depends(get_db)):
+    rows = db.execute(
+        text("SELECT * FROM rate_contracts ORDER BY id DESC")
+    ).mappings().all()
+    return [
+        {
+            "id": r["id"],
+            "arc_number": r["arc_number"],
+            "vendor_name": r["vendor_name"],
+            "vendor_address": r.get("vendor_address") or "",
+            "vendor_contact": r.get("vendor_contact") or "",
+            "vendor_email": r.get("vendor_email") or "",
+            "product_description": r["product_description"],
+            "make_brand": r.get("make_brand") or "",
+            "unit_price": float(r["unit_price"] or 0),
+            "gst_percentage": float(r.get("gst_percentage") or 18),
+            "total_quantity": int(r["total_quantity"] or 0),
+            "remaining_quantity": int(r["remaining_quantity"] or 0),
+            "valid_from": r.get("valid_from") or "",
+            "valid_until": r.get("valid_until") or "",
+            "payment_terms": r.get("payment_terms") or "100% against Invoice on ARC Drawdown",
+            "advance_percentage": float(r.get("advance_percentage") or 0),
+            "balance_due_days": int(r.get("balance_due_days") or 0),
+            "contract_file_url": r.get("contract_file_url"),
+            "remarks": r.get("remarks") or "",
+            "is_active": bool(r.get("is_active", True)),
+            "created_by": r.get("created_by") or ""
+        }
+        for r in rows
+    ]
+
+@app.post("/api/arc-contracts", status_code=201)
+async def register_new_arc_contract(
+    vendor_name: str = Form(...),
+    product_description: str = Form(...),
+    unit_price: float = Form(...),
+    total_quantity: int = Form(...),
+    gst_percentage: float = Form(18.0),
+    make_brand: str = Form(""),
+    vendor_address: str = Form(""),
+    vendor_contact: str = Form(""),
+    vendor_email: str = Form(""),
+    valid_from: str = Form(""),
+    valid_until: str = Form(""),
+    payment_terms: str = Form("100% against Invoice on ARC Drawdown"),
+    advance_percentage: float = Form(0.0),
+    balance_due_days: int = Form(0),
+    remarks: str = Form(""),
+    created_by: str = Form("Purchase Executive"),
+    file: Optional[UploadFile] = File(None),
+    db: Session = Depends(get_db)
+):
+    arc_number = f"ARC-{get_ist_time().strftime('%Y')}-{random.randint(1000, 9999)}"
+    contract_file_url = None
+
+    if file:
+        ext = os.path.splitext(file.filename)[1].lower()
+        if ext not in [".pdf", ".png", ".jpg", ".jpeg"]:
+            raise HTTPException(status_code=400, detail="Allowed ARC contract file formats: PDF, PNG, JPG.")
+        timestamp = get_ist_time().strftime("%Y%m%d_%H%M%S")
+        try:
+            upload_res = cloudinary.uploader.upload(
+                file.file,
+                public_id=f"{arc_number}_{timestamp}",
+                folder="aarvi_arc_contracts",
+                resource_type="auto"
+            )
+            contract_file_url = upload_res.get("secure_url")
+        except Exception as e:
+            logger.error(f"ARC contract upload failed: {str(e)}")
+            raise HTTPException(status_code=500, detail="Failed to upload ARC document.")
+
+    # Auto-register vendor in Master Directory if new
+    clean_vname = vendor_name.strip()
+    if clean_vname and not db.query(models.Vendor).filter(models.Vendor.name == clean_vname).first():
+        db.add(models.Vendor(
+            name=clean_vname,
+            address=vendor_address or "",
+            contact_number=vendor_contact or "",
+            email=vendor_email or "",
+            is_active=True
+        ))
+        db.commit()
+
+    db.execute(
+        text("""
+            INSERT INTO rate_contracts (
+                arc_number, vendor_name, vendor_address, vendor_contact, vendor_email,
+                product_description, make_brand, unit_price, gst_percentage,
+                total_quantity, remaining_quantity, valid_from, valid_until,
+                payment_terms, advance_percentage, balance_due_days,
+                contract_file_url, remarks, is_active, created_by, created_at
+            ) VALUES (
+                :arc_no, :vname, :vaddr, :vcont, :vemail,
+                :pdesc, :mbrand, :uprice, :gst,
+                :tqty, :rqty, :vfrom, :vuntil,
+                :pterms, :adv, :bday,
+                :furl, :rem, TRUE, :cby, :cat
+            )
+        """),
+        {
+            "arc_no": arc_number,
+            "vname": clean_vname,
+            "vaddr": vendor_address,
+            "vcont": vendor_contact,
+            "vemail": vendor_email,
+            "pdesc": product_description,
+            "mbrand": make_brand,
+            "uprice": unit_price,
+            "gst": gst_percentage,
+            "tqty": total_quantity,
+            "rqty": total_quantity,
+            "vfrom": valid_from,
+            "vuntil": valid_until,
+            "pterms": payment_terms,
+            "adv": advance_percentage,
+            "bday": balance_due_days,
+            "furl": contract_file_url,
+            "rem": remarks,
+            "cby": created_by,
+            "cat": get_ist_time()
+        }
+    )
+    db.commit()
+    return {"arc_number": arc_number, "message": "Annual Rate Contract saved successfully."}
+
+@app.get("/api/arc-contracts/{arc_id}/drawdowns", response_model=List[dict])
+def get_arc_drawdown_history(arc_id: int, db: Session = Depends(get_db)):
+    rows = db.execute(
+        text("SELECT * FROM rate_contract_drawdowns WHERE arc_id = :aid ORDER BY id DESC"),
+        {"aid": arc_id}
+    ).mappings().all()
+    return [
+        {
+            "id": r["id"],
+            "arc_number": r["arc_number"],
+            "ticket_number": r["ticket_number"],
+            "po_number": r.get("po_number") or "",
+            "project_code": r.get("project_code") or "",
+            "project_name": r.get("project_name") or "",
+            "quantity_drawn": int(r["quantity_drawn"] or 0),
+            "balance_after": int(r["balance_after"] or 0),
+            "invoice_no": r.get("invoice_no") or "",
+            "invoice_date": r.get("invoice_date") or "",
+            "invoice_url": r.get("invoice_url"),
+            "created_by": r.get("created_by") or "",
+            "created_at": str(r.get("created_at"))[:16] if r.get("created_at") else ""
+        }
+        for r in rows
+    ]
+
+@app.post("/api/requisitions/{ticket_number}/arc-drawdown")
+async def execute_arc_drawdown_for_ticket(
+    ticket_number: str,
+    background_tasks: BackgroundTasks,
+    arc_id: int = Form(...),
+    item_index: int = Form(...),
+    quantity_drawn: int = Form(...),
+    user_name: str = Form("Purchase Executive"),
+    invoice_no: str = Form(""),
+    invoice_date: str = Form(""),
+    remarks: str = Form(""),
+    file: Optional[UploadFile] = File(None),
+    db: Session = Depends(get_db)
+):
+    ticket = db.query(models.MaterialTicket).filter(models.MaterialTicket.ticket_number == ticket_number).first()
+    if not ticket:
+        raise HTTPException(status_code=404, detail="Requisition ticket not found.")
+
+    arc = db.execute(
+        text("SELECT * FROM rate_contracts WHERE id = :aid"),
+        {"aid": arc_id}
+    ).mappings().first()
+    if not arc:
+        raise HTTPException(status_code=404, detail="ARC contract not found.")
+
+    today_str = get_ist_time().strftime('%Y-%m-%d')
+    if arc.get("valid_until") and str(arc["valid_until"]) < today_str:
+        raise HTTPException(status_code=400, detail=f"ARC {arc['arc_number']} expired on {arc['valid_until']}.")
+
+    rem_qty = int(arc["remaining_quantity"] or 0)
+    if quantity_drawn <= 0 or quantity_drawn > rem_qty:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Requested {quantity_drawn} exceeds remaining ARC balance ({rem_qty})."
+        )
+
+    new_balance = rem_qty - quantity_drawn
+    unit_rate = float(arc["unit_price"] or 0)
+    gst_pct = float(arc.get("gst_percentage") or 18.0)
+    base_val = round(unit_rate * quantity_drawn, 2)
+    net_val = round(base_val * (1.0 + gst_pct / 100.0), 2)
+    adv_pct = float(arc.get("advance_percentage") or 0.0)
+    bal_days = int(arc.get("balance_due_days") or 0)
+    p_terms = arc.get("payment_terms") or f"ARC {arc['arc_number']} Fixed-Rate Call-Off"
+
+    # Upload optional vendor invoice right away
+    invoice_url = None
+    if file:
+        ext = os.path.splitext(file.filename)[1].lower()
+        if ext not in [".pdf", ".png", ".jpg", ".jpeg"]:
+            raise HTTPException(status_code=400, detail="Only PDF/Image invoices allowed.")
+        timestamp = get_ist_time().strftime("%Y%m%d_%H%M%S")
+        try:
+            up = cloudinary.uploader.upload(
+                file.file,
+                public_id=f"ARC_INV_{ticket_number}_{timestamp}",
+                folder="aarvi_invoices",
+                resource_type="auto"
+            )
+            invoice_url = up.get("secure_url")
+        except Exception as e:
+            logger.error(f"ARC invoice upload failed: {str(e)}")
+            raise HTTPException(status_code=500, detail="Failed to upload vendor invoice.")
+
+    # 1. Deduct quantity from ARC pool
+    db.execute(
+        text("UPDATE rate_contracts SET remaining_quantity = :nbal WHERE id = :aid"),
+        {"nbal": new_balance, "aid": arc_id}
+    )
+
+    # 2. Update TicketItem quantity to match drawdown
+    db.query(models.TicketItem).filter(
+        models.TicketItem.ticket_number == ticket_number,
+        models.TicketItem.item_index == item_index
+    ).update({"quantity": quantity_drawn})
+
+    # 3. Insert locked winning Quotation row tied to ARC (skips 3-quote comparison)
+    db.query(models.Quotation).filter(
+        models.Quotation.ticket_number == ticket_number,
+        models.Quotation.item_index == item_index
+    ).delete()
+
+    arc_quote = models.Quotation(
+        ticket_number=ticket_number,
+        item_index=item_index,
+        vendor_name=arc["vendor_name"],
+        vendor_address=arc.get("vendor_address") or "",
+        vendor_contact=arc.get("vendor_contact") or "",
+        vendor_email=arc.get("vendor_email") or "",
+        product_description=arc["product_description"],
+        make_brand=arc.get("make_brand") or "",
+        quantity=quantity_drawn,
+        unit_price=unit_rate,
+        gst_percentage=gst_pct,
+        base_total_value=base_val,
+        total_amount=net_val,
+        net_amount_payable=net_val,
+        payment_terms=p_terms,
+        time_of_delivery="Immediate (ARC Call-Off)",
+        special_terms=f"Fulfilled via Annual Rate Contract {arc['arc_number']}. Remaining Pool: {new_balance}/{arc['total_quantity']}.",
+        file_url=arc.get("contract_file_url") or "",
+        is_selected=True
+    )
+    db.add(arc_quote)
+    db.commit()
+    db.refresh(arc_quote)
+
+    try:
+        quote_table = getattr(models.Quotation, "__tablename__", "quotations")
+        db.execute(
+            text(f"UPDATE {quote_table} SET advance_percentage = :adv, balance_due_days = :bday, arc_id = :aid, arc_number = :ano WHERE id = :qid"),
+            {"adv": adv_pct, "bday": bal_days, "aid": arc_id, "ano": arc["arc_number"], "qid": arc_quote.id}
+        )
+        db.commit()
+    except Exception:
+        db.rollback()
+
+    # 4. Check if all rows on this ticket now have a selected quote
+    total_items_count = db.query(models.TicketItem).filter(models.TicketItem.ticket_number == ticket_number).count()
+    selected_quotes_count = db.query(models.Quotation).filter(
+        models.Quotation.ticket_number == ticket_number,
+        models.Quotation.is_selected == True
+    ).count()
+
+    po_obj = db.query(models.PurchaseOrder).filter(models.PurchaseOrder.ticket_number == ticket_number).first()
+    if not po_obj:
+        po_number = f"CALLOFF-{arc['arc_number'].split('-')[-1]}-{random.randint(1000, 9999)}"
+        po_obj = models.PurchaseOrder(
+            po_number=po_number,
+            ticket_number=ticket_number,
+            pdf_url=arc.get("contract_file_url") or f"/storage/aarvi_pos/{po_number}.pdf",
+            signed_po_url=arc.get("contract_file_url"),
+            invoice_no=invoice_no,
+            invoice_date=invoice_date,
+            invoice_duration=p_terms,
+            invoice_remark=remarks or f"ARC Drawdown ({quantity_drawn} units from {arc['arc_number']})",
+            proforma_invoice_url=invoice_url,
+            gst_status="Pending"
+        )
+        db.add(po_obj)
+        db.commit()
+    else:
+        po_number = po_obj.po_number
+        if invoice_no:
+            po_obj.invoice_no = invoice_no
+        if invoice_date:
+            po_obj.invoice_date = invoice_date
+        if invoice_url:
+            po_obj.proforma_invoice_url = invoice_url
+        db.commit()
+
+    # Save ARC metadata on PurchaseOrder
+    try:
+        po_table = getattr(models.PurchaseOrder, "__tablename__", "purchase_orders")
+        db.execute(
+            text(
+                f"UPDATE {po_table} SET arc_id = :aid, arc_number = :ano, "
+                f"advance_percentage = :adv, balance_due_days = :bday WHERE po_number = :pno"
+            ),
+            {"aid": arc_id, "ano": arc["arc_number"], "adv": adv_pct, "bday": bal_days, "pno": po_number}
+        )
+        db.commit()
+    except Exception:
+        db.rollback()
+
+    # 5. Record ARC Drawdown audit entry
+    db.execute(
+        text("""
+            INSERT INTO rate_contract_drawdowns (
+                arc_id, arc_number, ticket_number, po_number, project_code, project_name,
+                item_index, quantity_drawn, balance_after, invoice_no, invoice_date,
+                invoice_url, remarks, created_by, created_at
+            ) VALUES (
+                :aid, :ano, :tno, :pno, :pcode, :pname,
+                :iidx, :qdrawn, :balafter, :invno, :invdt,
+                :invurl, :rem, :cby, :cat
+            )
+        """),
+        {
+            "aid": arc_id,
+            "ano": arc["arc_number"],
+            "tno": ticket_number,
+            "pno": po_number,
+            "pcode": ticket.project_code,
+            "pname": ticket.project_name,
+            "iidx": item_index,
+            "qdrawn": quantity_drawn,
+            "balafter": new_balance,
+            "invno": invoice_no,
+            "invdt": invoice_date,
+            "invurl": invoice_url,
+            "rem": remarks,
+            "cby": user_name,
+            "cat": get_ist_time()
+        }
+    )
+
+    ticket_completed_sourcing = selected_quotes_count >= total_items_count
+    if ticket_completed_sourcing:
+        # Skip 3-quote bidding and PO digital signature completely:
+        # If invoice was attached right now -> route to PM Invoice Clearance; otherwise -> Approved (ready in Master PO Ledger for invoice upload & GRN)
+        if invoice_url or invoice_no:
+            ticket.status = "PI Pending PM Approval"
+            pm = db.query(models.User).filter(models.User.id == ticket.assigned_project_manager_id).first()
+            if pm and pm.email:
+                background_tasks.add_task(
+                    send_workflow_email,
+                    recipient_email=pm.email,
+                    recipient_name=pm.name,
+                    subject=f"ARC Call-Off Invoice Pending Approval: {po_number}",
+                    ticket_number=ticket_number,
+                    project_name=ticket.project_name,
+                    status="PI Pending PM Approval"
+                )
+        else:
+            ticket.status = "Dispatched"
+
+    db.add(models.TicketHistory(
+        ticket_number=ticket_number,
+        user_name=user_name,
+        action_taken=f"ARC Drawdown Executed ({arc['arc_number']})",
+        remarks=(
+            f"Deducted {quantity_drawn} units from {arc['arc_number']} ({arc['vendor_name']} @ ₹{unit_rate:,.2f}/unit). "
+            f"Remaining Contract Pool: {new_balance}/{arc['total_quantity']}. Call-Off Ref: {po_number}."
+        )
+    ))
+    db.commit()
+
+    return {
+        "message": f"Deducted {quantity_drawn} units from {arc['arc_number']} (Call-Off {po_number}).",
+        "po_number": po_number,
+        "remaining_quantity": new_balance,
+        "ticket_completed_sourcing": ticket_completed_sourcing,
+        "status": ticket.status
+    }
 
 # -------------------------------------------------------------------
 # STAGE 4 & 5: MANAGEMENT SIGN-OFF
@@ -826,6 +1354,43 @@ def process_financial_signoff(
             gst_status="Pending" 
         )
         db.add(new_po)
+        db.commit()
+
+        # Copy winning quotation's milestone terms onto the new PurchaseOrder
+        winning_q = db.query(models.Quotation).filter(
+            models.Quotation.ticket_number == ticket_number,
+            models.Quotation.is_selected == True
+        ).first()
+        if winning_q:
+            q_adv = float(getattr(winning_q, "advance_percentage", 0) or 0)
+            q_days = int(getattr(winning_q, "balance_due_days", 0) or 0)
+            if q_adv == 0 and q_days == 0:
+                try:
+                    q_table = getattr(models.Quotation, "__tablename__", "quotations")
+                    q_row = db.execute(
+                        text(f"SELECT advance_percentage, balance_due_days FROM {q_table} WHERE id = :qid"),
+                        {"qid": winning_q.id}
+                    ).mappings().first()
+                    if q_row:
+                        q_adv = float(q_row.get("advance_percentage") or 0)
+                        q_days = int(q_row.get("balance_due_days") or 0)
+                except Exception:
+                    db.rollback()
+            adv_pct, bal_days = extract_milestone_terms(winning_q.payment_terms, q_adv, q_days)
+            try:
+                po_table = getattr(models.PurchaseOrder, "__tablename__", "purchase_orders")
+                db.execute(
+                    text(
+                        f"UPDATE {po_table} SET advance_percentage = :adv, balance_due_days = :bday, "
+                        f"invoice_duration = COALESCE(NULLIF(invoice_duration, ''), :pterms) "
+                        f"WHERE po_number = :pno"
+                    ),
+                    {"adv": adv_pct, "bday": bal_days, "pterms": winning_q.payment_terms or "", "pno": po_number}
+                )
+                db.commit()
+            except Exception:
+                db.rollback()
+
         remarks_text = f"Budget cleared by {payload.user_name}. Winning vendor bids locked. Draft PO template {po_number} generated and sent to Purchasing Department."
         
         purchase_execs = db.query(models.User).filter(models.User.role == "Purchase Executive", models.User.is_active == True).all()
@@ -1018,7 +1583,9 @@ def get_purchase_history(db: Session = Depends(get_db)):
         models.MaterialTicket.status.in_([
             "Pending Project Manager", "Pending Director", "Awaiting Digital Signature", 
             "Approved", "Dispatched", "PI Pending PM Approval", "PI Approved - Sent to Accounts",
-            "Partially Delivered", "Material Discrepancy Raised", "Delivered - GRN Logged", "Closed / Completed"
+            "Balance Pending PM Approval", "Balance Approved - Sent to Accounts",
+            "Partially Disbursed", "Partially Delivered", "Material Discrepancy Raised",
+            "Delivered - GRN Logged", "Closed / Completed", "Extra Usage - Pending Purchase"
         ])
     ).order_by(models.MaterialTicket.created_at.desc()).all()
     
@@ -1026,7 +1593,9 @@ def get_purchase_history(db: Session = Depends(get_db)):
     for t in tickets:
         log = db.query(models.TicketHistory).filter(
             models.TicketHistory.ticket_number == t.ticket_number,
-            models.TicketHistory.action_taken.in_(["Quotations Processed", "PO Digitally Signed", "Explicit Sign-Off Applied", "Proforma Invoice Uploaded"])
+            models.TicketHistory.action_taken.in_([
+                "Quotations Processed", "PO Digitally Signed", "Explicit Sign-Off Applied", "Proforma Invoice Uploaded"
+            ])
         ).order_by(models.TicketHistory.id.desc()).first()
         
         response.append({
@@ -1053,7 +1622,12 @@ def get_pending_management_approval_tickets(manager_id: int, db: Session = Depen
                 models.MaterialTicket.assigned_project_manager_id == manager_id,
                 models.MaterialTicket.assigned_project_manager_id == None
             ),
-            models.MaterialTicket.status.in_(["Pending Project Manager", "Query Raised", "PI Pending PM Approval"])
+            models.MaterialTicket.status.in_([
+                "Pending Project Manager",
+                "Query Raised",
+                "PI Pending PM Approval",
+                "Balance Pending PM Approval"
+            ])
         ).order_by(models.MaterialTicket.created_at.desc()).all()
         
     return [{"ticket_number": t.ticket_number, "project_code": t.project_code, "project_name": t.project_name, "status": t.status} for t in tickets]
@@ -1068,7 +1642,9 @@ def get_pm_history(manager_id: int, db: Session = Depends(get_db)):
         models.MaterialTicket.status.in_([
             "Pending Director", "Awaiting Digital Signature", "Approved", 
             "Dispatched", "PI Pending PM Approval", "PI Approved - Sent to Accounts",
-            "Partially Delivered", "Material Discrepancy Raised", "Delivered - GRN Logged", "Closed / Completed"
+            "Balance Pending PM Approval", "Balance Approved - Sent to Accounts",
+            "Partially Disbursed", "Partially Delivered", "Material Discrepancy Raised",
+            "Delivered - GRN Logged", "Closed / Completed"
         ])
     ).order_by(models.MaterialTicket.created_at.desc()).all()
     
@@ -1076,7 +1652,7 @@ def get_pm_history(manager_id: int, db: Session = Depends(get_db)):
     for t in tickets:
         log = db.query(models.TicketHistory).filter(
             models.TicketHistory.ticket_number == t.ticket_number,
-            models.TicketHistory.action_taken == "Approve"
+            models.TicketHistory.action_taken.in_(["Approve", "Proforma Invoice Approved", "Milestone Balance Approved"])
         ).order_by(models.TicketHistory.id.desc()).first()
         
         response.append({
@@ -1121,6 +1697,8 @@ def get_ticket_vendor_quotations(ticket_number: str, db: Session = Depends(get_d
             "product_description": q.product_description,
             "make_brand": q.make_brand,
             "quantity": q.quantity,
+            "unit_price": float(q.unit_price or 0),
+            "payment_terms": q.payment_terms,
             "time_of_delivery": q.time_of_delivery,
             "special_terms": q.special_terms,
             "is_selected": q.is_selected,
@@ -1224,7 +1802,6 @@ def generate_native_vector_pdf(po_number: str, db: Session = Depends(get_db)):
     net_total = sum(float(q.net_amount_payable or q.total_amount or 0) for q in winning_quotes)
     gst_adj = net_total - base_total
     
-    # 🎯 FIX #3: Identify Subscription Category
     category = ticket.category if ticket else "GOODS"
     is_subscription = category == "SUBSCRIPTION"
     title_text = "IT & SOFTWARE SUBSCRIPTION AGREEMENT" if is_subscription else "PURCHASE ORDER"
@@ -1266,7 +1843,6 @@ def generate_native_vector_pdf(po_number: str, db: Session = Depends(get_db)):
         </tr>
         """
 
-    # 🎯 DYNAMIC CLAUSES BASED ON IT / SUBSCRIPTION
     if is_subscription:
         terms_html = f"""
         <p><b>1. PRICE:</b> The cost of Subscription with GST as shown above is Rs. {net_total:,.2f}/- ({amount_in_words}).</p>
@@ -1424,7 +2000,6 @@ def download_word_purchase_order(po_number: str, db: Session = Depends(get_db)):
     net_total = sum(float(q.net_amount_payable or q.total_amount or 0) for q in winning_quotes)
     gst_adj = net_total - base_total
     
-    # 🎯 FIX #3: Identify Subscription Category
     category = ticket.category if ticket else "GOODS"
     is_subscription = category == "SUBSCRIPTION"
     title_text = "IT & SOFTWARE SUBSCRIPTION AGREEMENT" if is_subscription else "PURCHASE ORDER"
@@ -1574,11 +2149,6 @@ def get_finalized_purchase_orders(
     user_role: Optional[str] = None, 
     db: Session = Depends(get_db)
 ):
-    """
-    Fetch finalized POs for the Master Ledger.
-    - Project Managers only see POs assigned to their user_id.
-    - Directors, Purchase, Accounts, Invoice Team, and Admins see ALL POs.
-    """
     query = db.query(
         models.PurchaseOrder, 
         models.MaterialTicket
@@ -1587,13 +2157,13 @@ def get_finalized_purchase_orders(
         models.PurchaseOrder.ticket_number == models.MaterialTicket.ticket_number
     ).filter(
         models.MaterialTicket.status.in_([
-            "Approved", "PI Pending PM Approval", "PI Approved - Sent to Accounts", 
+            "Approved", "PI Pending PM Approval", "PI Approved - Sent to Accounts",
+            "Balance Pending PM Approval", "Balance Approved - Sent to Accounts",
             "Dispatched", "Partially Delivered", "Material Discrepancy Raised", 
             "Delivered - GRN Logged", "Partially Disbursed", "Closed / Completed"
         ])
     )
     
-    # 🎯 PM SPECIFIC FILTERING: PMs only see POs for their assigned projects
     if user_role == "Project Manager" and user_id:
         query = query.filter(models.MaterialTicket.assigned_project_manager_id == user_id)
         
@@ -1617,7 +2187,7 @@ def get_finalized_purchase_orders(
         grand_total = float(sum((q.total_amount or 0) for q in winning_quotes)) if winning_quotes else 0.0
         base_total = float(sum((q.base_total_value or 0) for q in winning_quotes)) if winning_quotes else 0.0
         gst_amount = grand_total - base_total
-        payment_terms = getattr(primary_quote, 'payment_terms', '100% Payment') if primary_quote else '100% Payment'
+        payment_terms = (getattr(po_obj, 'invoice_duration', '') or getattr(primary_quote, 'payment_terms', '') or '100% Payment')
         contract_duration = getattr(primary_quote, 'time_of_delivery', 'N/A') if primary_quote else 'N/A'
         
         items = db.query(models.TicketItem).filter(models.TicketItem.ticket_number == po_obj.ticket_number).all()
@@ -1635,9 +2205,12 @@ def get_finalized_purchase_orders(
             models.TicketHistory.remarks.contains("Site Manager")
         ).order_by(models.TicketHistory.timestamp.desc()).first()
         site_manager = sm_log.user_name if sm_log else "Pending / N/A"
+
+        ext_meta = get_po_extended_meta(db, po_obj.po_number)
         
         response.append({
             "po_number": po_obj.po_number,
+            "arc_number": ext_meta.get("arc_number") or "",
             "ticket_number": po_obj.ticket_number,
             "generated_at": po_obj.generated_at.strftime('%d-%b-%Y %I:%M %p') if po_obj.generated_at else "N/A",
             "requisition_date": ticket_obj.created_at.strftime('%d-%b-%Y') if getattr(ticket_obj, 'created_at', None) else "N/A",
@@ -1647,6 +2220,10 @@ def get_finalized_purchase_orders(
             "vendor_contact": getattr(primary_quote, 'vendor_contact', 'N/A') if primary_quote else 'N/A',
             "purpose": aggregated_purpose,
             "payment_terms": payment_terms,
+            "advance_percentage": float(ext_meta.get("advance_percentage") or 0),
+            "balance_due_days": int(ext_meta.get("balance_due_days") or 0),
+            "balance_due_date": ext_meta.get("balance_due_date") or "",
+            "balance_pm_status": ext_meta.get("balance_pm_status") or "NONE",
             "contract_duration": contract_duration,
             "base_total": base_total,
             "gst_amount": gst_amount,
@@ -1686,6 +2263,196 @@ def get_finalized_purchase_orders(
         })
         
     return response
+
+# =====================================================================
+# 🎯 UPDATE #2B: MILESTONE DUE ALERTS (5-DAY POPUP) & PM BALANCE GATE
+# =====================================================================
+@app.get("/api/purchase-orders/milestone-due-alerts", response_model=List[dict])
+def get_milestone_balance_due_alerts(db: Session = Depends(get_db)):
+    """
+    Returns split-payment POs where an advance has been paid (or day-bound credit applies),
+    balance > 0, and balance_due_days > 0 — running strictly on commercial payment terms
+    INDEPENDENT of whether GRN has been logged yet.
+    """
+    today = get_ist_time().date()
+    orders = db.query(models.PurchaseOrder, models.MaterialTicket).join(
+        models.MaterialTicket,
+        models.PurchaseOrder.ticket_number == models.MaterialTicket.ticket_number
+    ).filter(
+        models.MaterialTicket.status.notin_(["Closed / Completed", "Rejected", "Contract Terminated & Closed"])
+    ).all()
+
+    alerts = []
+    for po_obj, ticket_obj in orders:
+        winning_quotes = db.query(models.Quotation).filter(
+            models.Quotation.ticket_number == po_obj.ticket_number,
+            models.Quotation.is_selected == True
+        ).all()
+        if not winning_quotes:
+            continue
+
+        grand_total = float(sum((q.total_amount or 0) for q in winning_quotes))
+        disbursed = float(getattr(po_obj, "disbursed_amount", 0) or 0)
+        remaining = grand_total - disbursed
+        if remaining <= 1.0:
+            continue
+
+        primary_q = winning_quotes[0]
+        ext = get_po_extended_meta(db, po_obj.po_number)
+        terms_text = getattr(po_obj, "invoice_duration", "") or getattr(primary_q, "payment_terms", "") or ""
+        adv_pct, bal_days = extract_milestone_terms(
+            terms_text,
+            float(ext.get("advance_percentage") or 0),
+            int(ext.get("balance_due_days") or 0)
+        )
+
+        # Must be a split/milestone order where advance is already paid (or 0% advance credit window)
+        if bal_days <= 0:
+            continue
+        if adv_pct > 0 and disbursed <= 0:
+            continue
+
+        # Determine due date: explicit balance_due_date -> or payment_date + bal_days -> or generated_at + bal_days
+        due_dt = None
+        if ext.get("balance_due_date"):
+            try:
+                due_dt = datetime.strptime(str(ext["balance_due_date"])[:10], "%Y-%m-%d").date()
+            except Exception:
+                due_dt = None
+
+        if not due_dt:
+            base_dt = None
+            if po_obj.payment_date:
+                for fmt in ("%Y-%m-%d", "%d-%m-%Y", "%d/%m/%Y"):
+                    try:
+                        base_dt = datetime.strptime(str(po_obj.payment_date).strip()[:10], fmt).date()
+                        break
+                    except Exception:
+                        continue
+            if not base_dt and po_obj.generated_at:
+                base_dt = po_obj.generated_at.date()
+            if base_dt:
+                due_dt = base_dt + timedelta(days=bal_days)
+
+        if not due_dt:
+            continue
+
+        days_left = (due_dt - today).days
+        bal_pm_status = ext.get("balance_pm_status") or "NONE"
+        if bal_pm_status == "APPROVED" or ticket_obj.status == "Balance Approved - Sent to Accounts":
+            continue
+
+        pm_user = db.query(models.User).filter(models.User.id == ticket_obj.assigned_project_manager_id).first()
+
+        alerts.append({
+            "po_number": po_obj.po_number,
+            "ticket_number": ticket_obj.ticket_number,
+            "project_code": ticket_obj.project_code,
+            "project_name": ticket_obj.project_name,
+            "project_manager": pm_user.name if pm_user else "",
+            "vendor_name": primary_q.vendor_name,
+            "payment_terms": terms_text or f"{adv_pct}% Advance & {100 - adv_pct}% within {bal_days} Days",
+            "advance_pct": adv_pct,
+            "remaining_pct": max(0.0, 100.0 - adv_pct),
+            "balance_due_days": bal_days,
+            "due_date": due_dt.strftime("%Y-%m-%d"),
+            "days_left": days_left,
+            "grand_total": grand_total,
+            "disbursed_amount": disbursed,
+            "remaining_balance": round(remaining, 2),
+            "utr_no": po_obj.utr_no or "",
+            "payment_date": po_obj.payment_date or "",
+            "payment_advice_url": po_obj.payment_advice_url,
+            "proforma_invoice_url": po_obj.proforma_invoice_url,
+            "tax_invoice_url": po_obj.tax_invoice_url,
+            "invoice_no": po_obj.invoice_no or "",
+            "tax_invoice_no": po_obj.tax_invoice_no or "",
+            "ticket_status": ticket_obj.status,
+            "pm_approval_requested": bal_pm_status == "PENDING_PM" or ticket_obj.status == "Balance Pending PM Approval"
+        })
+
+    alerts.sort(key=lambda x: x["days_left"])
+    return alerts
+
+@app.post("/api/purchase-orders/{po_number}/request-balance-pm-approval")
+async def request_milestone_balance_pm_approval(
+    po_number: str,
+    background_tasks: BackgroundTasks,
+    user_name: str = Form("Purchase Executive"),
+    invoice_no: str = Form(""),
+    remarks: str = Form(""),
+    file: Optional[UploadFile] = File(None),
+    db: Session = Depends(get_db)
+):
+    po = db.query(models.PurchaseOrder).filter(models.PurchaseOrder.po_number == po_number).first()
+    if not po:
+        raise HTTPException(status_code=404, detail="Purchase Order not found.")
+
+    ticket = db.query(models.MaterialTicket).filter(models.MaterialTicket.ticket_number == po.ticket_number).first()
+    if not ticket:
+        raise HTTPException(status_code=404, detail="Linked Material Ticket not found.")
+
+    balance_doc_url = po.tax_invoice_url or po.proforma_invoice_url
+    if file:
+        ext = os.path.splitext(file.filename)[1].lower()
+        if ext not in [".pdf", ".png", ".jpg", ".jpeg"]:
+            raise HTTPException(status_code=400, detail="Only PDF and Image files are allowed.")
+        timestamp = get_ist_time().strftime("%Y%m%d_%H%M%S")
+        try:
+            up = cloudinary.uploader.upload(
+                file.file,
+                public_id=f"BAL_INV_{po_number}_{timestamp}",
+                folder="aarvi_tax_invoices",
+                resource_type="auto"
+            )
+            balance_doc_url = up.get("secure_url")
+            po.tax_invoice_url = balance_doc_url
+        except Exception as e:
+            logger.error(f"Balance invoice upload failed: {str(e)}")
+            raise HTTPException(status_code=500, detail="Failed to upload balance invoice.")
+
+    if invoice_no:
+        po.tax_invoice_no = invoice_no
+
+    # Route ticket to Project Manager mandatory gate BEFORE Accounts can pay remaining balance
+    ticket.status = "Balance Pending PM Approval"
+
+    try:
+        po_table = getattr(models.PurchaseOrder, "__tablename__", "purchase_orders")
+        db.execute(
+            text(
+                f"UPDATE {po_table} SET balance_pm_status = 'PENDING_PM', "
+                f"balance_invoice_url = :burl, balance_remarks = :brem WHERE po_number = :pno"
+            ),
+            {"burl": balance_doc_url, "brem": remarks, "pno": po_number}
+        )
+    except Exception:
+        db.rollback()
+
+    db.add(models.TicketHistory(
+        ticket_number=ticket.ticket_number,
+        user_name=user_name,
+        action_taken="Milestone Balance Sent to PM",
+        remarks=(
+            f"Pending balance release requested for {po_number} (Prior Disbursed: ₹{float(po.disbursed_amount or 0):,.2f}, "
+            f"UTR: {po.utr_no or 'N/A'}). Notes: {remarks or 'Routed with payment history & docs for PM approval.'}"
+        )
+    ))
+    db.commit()
+
+    pm = db.query(models.User).filter(models.User.id == ticket.assigned_project_manager_id).first()
+    if pm and pm.email:
+        background_tasks.add_task(
+            send_workflow_email,
+            recipient_email=pm.email,
+            recipient_name=pm.name,
+            subject=f"Action Required: Approve Pending Milestone Balance for {po_number}",
+            ticket_number=ticket.ticket_number,
+            project_name=ticket.project_name,
+            status="Balance Pending PM Approval"
+        )
+
+    return {"message": f"Balance packet for {po_number} routed to Project Manager.", "status": ticket.status}
 
 class UpdateBillingDatePayload(BaseModel):
     user_name: str
@@ -1734,6 +2501,19 @@ async def update_po_invoice_details(
     po.invoice_date = invoice_date
     po.invoice_remark = invoice_remark
     po.invoice_duration = invoice_duration
+
+    # Sync milestone numbers if payment_terms text was updated here
+    adv_pct, bal_days = extract_milestone_terms(invoice_duration)
+    if adv_pct > 0 or bal_days > 0:
+        try:
+            po_table = getattr(models.PurchaseOrder, "__tablename__", "purchase_orders")
+            db.execute(
+                text(f"UPDATE {po_table} SET advance_percentage = :adv, balance_due_days = :bday WHERE po_number = :pno"),
+                {"adv": adv_pct, "bday": bal_days, "pno": po_number}
+            )
+            db.commit()
+        except Exception:
+            db.rollback()
     
     if file:
         ext = os.path.splitext(file.filename)[1].lower()
@@ -1930,7 +2710,6 @@ def mark_po_gst_as_paid(
     is_fully_paid = (grand_total - disbursed) <= 1.0
     is_delivered = ticket and ticket.status in ["Delivered - GRN Logged", "Closed / Completed"]
     
-    # 🎯 FIX #5: Master PO Status mapping - Order closed if fully delivered and paid
     if is_fully_paid and is_delivered:
         ticket.status = "Closed / Completed"
         log_msg += " | All financial, delivery, and GST liabilities fulfilled. Order officially Closed / Completed."
@@ -2197,7 +2976,6 @@ def get_user_notifications(user_id: int, db: Session = Depends(get_db)):
                 "link": f"/dashboard/vetting"
             })
 
-        # 🎯 Notify Project Manager of pending site expenses (Employee / Vendor)
         if user.role == "Project Manager":
             pm_claims = db.query(models.ExpenseClaim).filter(
                 models.ExpenseClaim.status == "Pending PM Approval"
@@ -2212,15 +2990,42 @@ def get_user_notifications(user_id: int, db: Session = Depends(get_db)):
                         "link": f"/dashboard/management"
                     })
 
+            bal_tickets = db.query(models.MaterialTicket).filter(
+                models.MaterialTicket.assigned_project_manager_id == user_id,
+                models.MaterialTicket.status == "Balance Pending PM Approval"
+            ).all()
+            for bt in bal_tickets:
+                notifications.append({
+                    "id": f"pm-bal-{bt.ticket_number}",
+                    "type": "alert",
+                    "message": f"Milestone Balance Packet for {bt.ticket_number} ({bt.project_code}) awaits your payment clearance.",
+                    "link": f"/dashboard/management"
+                })
+
     elif user.role == "Purchase Executive":
         pending_sourcing = db.query(models.MaterialTicket).filter(models.MaterialTicket.status == "Pending Sourcing").all()
         for t in pending_sourcing:
             notifications.append({
                 "id": f"sourcing-{t.ticket_number}",
                 "type": "info",
-                "message": f"Requisition {t.ticket_number} approved. Please attach vendor quotation sheets.",
+                "message": f"Requisition {t.ticket_number} approved. Please attach vendor quotation sheets or fulfill via ARC.",
                 "link": f"/dashboard/sourcing"
             })
+
+        # Surface 5-day milestone due alerts in Purchase bell notifications too
+        try:
+            due_alerts = get_milestone_balance_due_alerts(db)
+            for da in due_alerts:
+                if int(da["days_left"]) <= 5 and not da["pm_approval_requested"]:
+                    notifications.append({
+                        "id": f"milestone-5d-{da['po_number']}",
+                        "type": "critical",
+                        "message": f"{da['po_number']} pending balance (₹{da['remaining_balance']:,.0f}) due in {da['days_left']} days — send to PM!",
+                        "link": f"/dashboard/sourcing"
+                    })
+        except Exception:
+            pass
+
     elif user.role == "Director":
         pending_director = db.query(models.MaterialTicket).filter(models.MaterialTicket.status == "Pending Director").all()
         for t in pending_director:
@@ -2266,7 +3071,16 @@ def get_sidebar_counts(user_id: int, role: str, db: Session = Depends(get_db)):
         ).count()
     
     if role == "Purchase Executive":
-        counts["pending_sourcing"] = db.query(models.MaterialTicket).filter(models.MaterialTicket.status == "Pending Sourcing").count()
+        sourcing_cnt = db.query(models.MaterialTicket).filter(models.MaterialTicket.status == "Pending Sourcing").count()
+        urgent_milestone_cnt = 0
+        try:
+            urgent_milestone_cnt = sum(
+                1 for a in get_milestone_balance_due_alerts(db)
+                if int(a["days_left"]) <= 5 and not a["pm_approval_requested"]
+            )
+        except Exception:
+            urgent_milestone_cnt = 0
+        counts["pending_sourcing"] = sourcing_cnt + urgent_milestone_cnt
         counts["pending_signature"] = db.query(models.MaterialTicket).filter(models.MaterialTicket.status == "Awaiting Digital Signature").count()
         counts["po_ledger_alerts"] = db.query(models.MaterialTicket).filter(models.MaterialTicket.status.in_(["Partially Delivered", "Material Discrepancy Raised"])).count()
     
@@ -2280,10 +3094,13 @@ def get_sidebar_counts(user_id: int, role: str, db: Session = Depends(get_db)):
                 models.MaterialTicket.assigned_project_manager_id == user_id,
                 models.MaterialTicket.assigned_project_manager_id == None
             ),
-            models.MaterialTicket.status.in_(["Pending Project Manager", "PI Pending PM Approval"])
+            models.MaterialTicket.status.in_([
+                "Pending Project Manager",
+                "PI Pending PM Approval",
+                "Balance Pending PM Approval"
+            ])
         ).count()
 
-        # Include pending site expense approvals in PM badge count
         pm_exp_pending = 0
         for c in db.query(models.ExpenseClaim).filter(models.ExpenseClaim.status == "Pending PM Approval").all():
             meta = resolve_expense_metadata(db, c)
@@ -2294,13 +3111,12 @@ def get_sidebar_counts(user_id: int, role: str, db: Session = Depends(get_db)):
         counts["po_ledger_alerts"] = db.query(models.MaterialTicket).filter(models.MaterialTicket.status.in_(["Partially Delivered", "Material Discrepancy Raised"])).count()
     
     if role in ["Accounts Executive", "Accounts", "Finance Manager"]:
-        counts["pending_disbursements"] = db.query(models.MaterialTicket).filter(models.MaterialTicket.status == "PI Approved - Sent to Accounts").count()
+        counts["pending_disbursements"] = db.query(models.MaterialTicket).filter(
+            models.MaterialTicket.status.in_(["PI Approved - Sent to Accounts", "Balance Approved - Sent to Accounts"])
+        ).count()
         counts["po_ledger_alerts"] = db.query(models.MaterialTicket).filter(models.MaterialTicket.status.in_(["Partially Delivered", "Material Discrepancy Raised"])).count()
-        
-        # 🎯 Add counts for PM-approved Site Claims Queue in Accounts
         counts["pending_employee_claims"] = db.query(models.ExpenseClaim).filter(models.ExpenseClaim.status == "Pending Accounts").count()
 
-    # 🎯 Add counts for Invoice & Recovery Desk across shared roles (PM scoped to own projects; others see all)
     if role in ["Invoice Team", "Accounts Executive", "Accounts", "Finance Manager", "Purchase Executive", "Director", "Project Manager", "Admin"]:
         inv_claims = db.query(models.ExpenseClaim).filter(
             models.ExpenseClaim.status == "Paid to Employee",
@@ -2337,14 +3153,36 @@ def get_po_by_ticket(ticket_number: str, db: Session = Depends(get_db)):
     po = db.query(models.PurchaseOrder).filter(models.PurchaseOrder.ticket_number == ticket_number).first()
     if not po:
         return {}
+    winning_quotes = db.query(models.Quotation).filter(
+        models.Quotation.ticket_number == ticket_number,
+        models.Quotation.is_selected == True
+    ).all()
+    grand_total = float(sum((q.total_amount or 0) for q in winning_quotes)) if winning_quotes else 0.0
+    disbursed = float(getattr(po, "disbursed_amount", 0) or 0)
+    ext = get_po_extended_meta(db, po.po_number)
+
     return {
         "po_number": po.po_number,
+        "arc_number": ext.get("arc_number") or "",
         "ticket_number": po.ticket_number,
         "invoice_no": po.invoice_no or "",
         "invoice_date": po.invoice_date or "",
         "invoice_remark": po.invoice_remark or "",
-        "invoice_duration": po.invoice_duration or "",
-        "proforma_invoice_url": po.proforma_invoice_url or None
+        "invoice_duration": po.invoice_duration or (winning_quotes[0].payment_terms if winning_quotes else "") or "",
+        "proforma_invoice_url": po.proforma_invoice_url or None,
+        "tax_invoice_no": po.tax_invoice_no or "",
+        "tax_invoice_date": po.tax_invoice_date or "",
+        "tax_invoice_url": po.tax_invoice_url or ext.get("balance_invoice_url") or None,
+        "signed_po_url": po.signed_po_url or None,
+        "grand_total": grand_total,
+        "disbursed_amount": disbursed,
+        "remaining_balance": max(0.0, grand_total - disbursed),
+        "utr_no": po.utr_no or "",
+        "payment_date": po.payment_date or "",
+        "payment_advice_url": po.payment_advice_url or None,
+        "balance_due_date": ext.get("balance_due_date") or "",
+        "balance_pm_status": ext.get("balance_pm_status") or "NONE",
+        "balance_remarks": ext.get("balance_remarks") or ""
     }
 
 class ApprovePIPayload(BaseModel):
@@ -2361,31 +3199,63 @@ def approve_proforma_invoice(
     ticket = db.query(models.MaterialTicket).filter(models.MaterialTicket.ticket_number == ticket_number).first()
     if not ticket:
         raise HTTPException(status_code=404, detail="Requisition not found.")
-    
-    ticket.status = "PI Approved - Sent to Accounts"
+
+    po = db.query(models.PurchaseOrder).filter(models.PurchaseOrder.ticket_number == ticket_number).first()
+    was_balance_gate = ticket.status == "Balance Pending PM Approval"
+
+    if was_balance_gate:
+        ticket.status = "Balance Approved - Sent to Accounts"
+        action_label = "Milestone Balance Approved"
+        default_note = "Pending milestone balance & payment history verified by PM. Unlocked in Accounts Desk for final payout."
+        if po:
+            try:
+                po_table = getattr(models.PurchaseOrder, "__tablename__", "purchase_orders")
+                db.execute(
+                    text(f"UPDATE {po_table} SET balance_pm_status = 'APPROVED' WHERE po_number = :pno"),
+                    {"pno": po.po_number}
+                )
+            except Exception:
+                db.rollback()
+    else:
+        ticket.status = "PI Approved - Sent to Accounts"
+        action_label = "Proforma Invoice Approved"
+        default_note = "Proforma Invoice verified and approved by PM. Routed to Accounts Desk for disbursement."
     
     db.add(models.TicketHistory(
         ticket_number=ticket_number,
         user_name=payload.user_name,
-        action_taken="Proforma Invoice Approved",
-        remarks=payload.remarks or "Proforma Invoice verified and approved by PM. Routed to Accounts Desk for disbursement."
+        action_taken=action_label,
+        remarks=payload.remarks or default_note
     ))
     
-    accounts_users = db.query(models.User).filter(models.User.role.in_(["Accounts Executive", "Accounts", "Finance Manager"]), models.User.is_active == True).all()
+    accounts_users = db.query(models.User).filter(
+        models.User.role.in_(["Accounts Executive", "Accounts", "Finance Manager"]),
+        models.User.is_active == True
+    ).all()
     for acc in accounts_users:
         if acc.email:
             background_tasks.add_task(
                 send_workflow_email,
                 recipient_email=acc.email,
                 recipient_name=acc.name,
-                subject=f"Payment Action: PI Approved for {ticket_number}",
+                subject=f"Payment Action: {'Milestone Balance' if was_balance_gate else 'PI'} Approved for {ticket_number}",
                 ticket_number=ticket_number,
                 project_name=ticket.project_name,
-                status="PI Approved - Sent to Accounts"
+                status=ticket.status
             )
     
     db.commit()
     return {"ticket_number": ticket_number, "status": ticket.status}
+
+@app.put("/api/requisitions/{ticket_number}/approve-balance")
+def approve_milestone_balance_alias(
+    ticket_number: str,
+    payload: ApprovePIPayload,
+    background_tasks: BackgroundTasks,
+    db: Session = Depends(get_db)
+):
+    """Dedicated alias endpoint for approving pending milestone balance packets."""
+    return approve_proforma_invoice(ticket_number, payload, background_tasks, db)
 
 # -------------------------------------------------------------------
 # 💳 PHASE 4: ACCOUNTS DESK & PAYMENT DISBURSEMENT ENDPOINTS
@@ -2394,7 +3264,9 @@ def approve_proforma_invoice(
 def get_pending_disbursement_pos(db: Session = Depends(get_db)):
     tickets = db.query(models.MaterialTicket).filter(
         models.MaterialTicket.status.in_([
-            "PI Approved - Sent to Accounts", 
+            "PI Approved - Sent to Accounts",
+            "Balance Approved - Sent to Accounts",
+            "Balance Pending PM Approval",
             "Partially Disbursed", 
             "Dispatched", 
             "Partially Delivered", 
@@ -2428,9 +3300,31 @@ def get_pending_disbursement_pos(db: Session = Depends(get_db)):
 
         pm_user = db.query(models.User).filter(models.User.id == ticket_obj.assigned_project_manager_id).first()
         project_manager = pm_user.name if pm_user else ""
+
+        po_num = po_obj.po_number if po_obj else f"PO-{ticket_obj.ticket_number.split('-')[-1]}"
+        ext = get_po_extended_meta(db, po_num) if po_obj else {}
+        terms_text = (getattr(po_obj, 'invoice_duration', '') if po_obj else '') or (getattr(primary_quote, 'payment_terms', '') if primary_quote else '') or '100% Payable'
+        adv_pct, bal_days = extract_milestone_terms(
+            terms_text,
+            float(ext.get("advance_percentage") or 0),
+            int(ext.get("balance_due_days") or 0)
+        )
+        is_recurring = getattr(primary_quote, 'is_recurring', False) if primary_quote else False
+        bal_pm_status = ext.get("balance_pm_status") or "NONE"
+
+        # Enforce PM Approval Gate before Accounts can disburse the remaining milestone balance (for non-recurring split POs)
+        requires_pm_balance_gate = (
+            not is_recurring
+            and already_disbursed > 0
+            and remaining_balance > 1.0
+            and bal_days > 0
+            and bal_pm_status != "APPROVED"
+            and ticket_obj.status != "Balance Approved - Sent to Accounts"
+        )
         
         response.append({
-            "po_number": po_obj.po_number if po_obj else f"PO-{ticket_obj.ticket_number.split('-')[-1]}",
+            "po_number": po_num,
+            "arc_number": ext.get("arc_number") or "",
             "ticket_number": ticket_obj.ticket_number,
             "project_name": ticket_obj.project_name,
             "project_code": ticket_obj.project_code,
@@ -2448,7 +3342,12 @@ def get_pending_disbursement_pos(db: Session = Depends(get_db)):
             "invoice_no": getattr(po_obj, 'invoice_no', '') or '' if po_obj else '',
             "invoice_date": getattr(po_obj, 'invoice_date', '') or '' if po_obj else '',
             "invoice_remark": getattr(po_obj, 'invoice_remark', '') or '' if po_obj else '',
-            "payment_terms": getattr(po_obj, 'invoice_duration', '') or '100% Payable' if po_obj else '100% Payable',
+            "payment_terms": terms_text,
+            "advance_percentage": adv_pct,
+            "balance_due_days": bal_days,
+            "balance_due_date": ext.get("balance_due_date") or "",
+            "balance_pm_status": bal_pm_status,
+            "requires_pm_balance_gate": requires_pm_balance_gate,
             "proforma_invoice_url": getattr(po_obj, 'proforma_invoice_url', None) if po_obj else None,
             "tax_invoice_no": getattr(po_obj, 'tax_invoice_no', '') or '' if po_obj else '',
             "tax_invoice_date": getattr(po_obj, 'tax_invoice_date', '') or '' if po_obj else '',
@@ -2456,8 +3355,9 @@ def get_pending_disbursement_pos(db: Session = Depends(get_db)):
             "utr_no": getattr(po_obj, 'utr_no', '') or '' if po_obj else '',
             "payment_date": getattr(po_obj, 'payment_date', '') or '' if po_obj else '',
             "payment_remark": getattr(po_obj, 'payment_remark', '') or '' if po_obj else '',
+            "payment_advice_url": getattr(po_obj, 'payment_advice_url', None) if po_obj else None,
             "gst_status": getattr(po_obj, 'gst_status', 'Pending') or 'Pending',
-            "is_recurring": getattr(primary_quote, 'is_recurring', False) if primary_quote else False,
+            "is_recurring": is_recurring,
             "security_deposit_amount": float(getattr(primary_quote, 'security_deposit_amount', 0) or 0),
             "monthly_rate": float(getattr(primary_quote, 'monthly_rate', getattr(primary_quote, 'unit_price', 0)) or 0),
             "contract_start_date": str(getattr(primary_quote, 'contract_start_date', '')) if primary_quote and getattr(primary_quote, 'contract_start_date', None) else '',
@@ -2487,21 +3387,46 @@ async def process_po_disbursement(
         models.Quotation.ticket_number == po.ticket_number,
         models.Quotation.is_selected == True
     ).all()
+    primary_quote = winning_quotes[0] if winning_quotes else None
+    is_recurring = getattr(primary_quote, "is_recurring", False) if primary_quote else False
     
     grand_total = float(sum((q.total_amount or 0) for q in winning_quotes)) if winning_quotes else 0.0
     previous_disbursed = float(getattr(po, 'disbursed_amount', 0) or 0)
+    ext = get_po_extended_meta(db, po_number)
+    terms_text = getattr(po, "invoice_duration", "") or (getattr(primary_quote, "payment_terms", "") if primary_quote else "")
+    adv_pct, bal_days = extract_milestone_terms(
+        terms_text,
+        float(ext.get("advance_percentage") or 0),
+        int(ext.get("balance_due_days") or 0)
+    )
+
+    ticket = db.query(models.MaterialTicket).filter(models.MaterialTicket.ticket_number == po.ticket_number).first()
+
+    # Safety Guard: Block releasing the 2nd/final milestone balance on non-recurring split POs unless PM approved it
+    if (
+        not is_recurring
+        and previous_disbursed > 0
+        and bal_days > 0
+        and (ext.get("balance_pm_status") or "NONE") != "APPROVED"
+        and (not ticket or ticket.status != "Balance Approved - Sent to Accounts")
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail="Project Manager approval is mandatory before releasing the remaining milestone balance."
+        )
     
     new_total_disbursed = previous_disbursed + float(disbursed_amount) + float(tds_amount)
     po.disbursed_amount = new_total_disbursed
     
     final_utr = utr_no.strip() if utr_no and utr_no.strip() else "DISBURSED-PENDING-UTR"
+    exec_date_str = payment_date or get_ist_time().strftime('%Y-%m-%d')
     po.utr_no = final_utr
-    po.payment_date = payment_date or get_ist_time().strftime('%Y-%m-%d')
+    po.payment_date = exec_date_str
     po.payment_remark = payment_remark
     
     if file:
-        ext = os.path.splitext(file.filename)[1].lower()
-        if ext not in [".pdf", ".png", ".jpg", ".jpeg"]:
+        ext_f = os.path.splitext(file.filename)[1].lower()
+        if ext_f not in [".pdf", ".png", ".jpg", ".jpeg"]:
             raise HTTPException(status_code=400, detail="Only PDF and Image files are allowed.")
             
         timestamp = get_ist_time().strftime("%Y%m%d_%H%M%S")
@@ -2519,12 +3444,39 @@ async def process_po_disbursement(
             logger.error(f"Cloudinary Upload Failed: {str(e)}")
             raise HTTPException(status_code=500, detail="Failed to upload payment receipt to cloud storage.")
     
-    ticket = db.query(models.MaterialTicket).filter(models.MaterialTicket.ticket_number == po.ticket_number).first()
+    remaining_balance = grand_total - new_total_disbursed
+
+    # 🎯 Start the independent day counter for remaining milestone balance right when advance is paid
+    if previous_disbursed == 0 and remaining_balance > 1.0 and bal_days > 0:
+        try:
+            start_dt = datetime.strptime(exec_date_str[:10], "%Y-%m-%d").date()
+        except Exception:
+            start_dt = get_ist_time().date()
+        computed_due_str = (start_dt + timedelta(days=bal_days)).strftime("%Y-%m-%d")
+        try:
+            po_table = getattr(models.PurchaseOrder, "__tablename__", "purchase_orders")
+            db.execute(
+                text(
+                    f"UPDATE {po_table} SET balance_due_date = :bdd, balance_pm_status = 'NONE', "
+                    f"advance_percentage = :adv, balance_due_days = :bday WHERE po_number = :pno"
+                ),
+                {"bdd": computed_due_str, "adv": adv_pct, "bday": bal_days, "pno": po_number}
+            )
+        except Exception:
+            db.rollback()
+    elif remaining_balance <= 1.0:
+        try:
+            po_table = getattr(models.PurchaseOrder, "__tablename__", "purchase_orders")
+            db.execute(
+                text(f"UPDATE {po_table} SET balance_pm_status = 'CLEARED' WHERE po_number = :pno"),
+                {"pno": po_number}
+            )
+        except Exception:
+            db.rollback()
+
     if ticket:
-        remaining_balance = grand_total - new_total_disbursed
         is_delivered = ticket.status in ["Delivered - GRN Logged", "Closed / Completed"]
         
-        # 🎯 FIX #5: Master PO Status mapping - Order closed if fully delivered and paid
         if remaining_balance > 1.0:
             ticket.status = "Delivered - GRN Logged" if is_delivered else "Partially Disbursed"
             log_msg = f"Partial Payment Ref {final_utr} logged (Bank Transfer: ₹{float(disbursed_amount):,.2f} | TDS Deducted: ₹{float(tds_amount):,.2f}). Total Disbursed: ₹{new_total_disbursed:,.2f} / ₹{grand_total:,.2f}. Outstanding Balance: ₹{remaining_balance:,.2f}."
@@ -2635,11 +3587,14 @@ async def process_goods_receipt_note(
             action = "Variable Usage Logged - Pending Verification"
             detail_text = f"Monthly log submitted with Extra Charges (KM: {extra_km}, Fuel: ₹{extra_fuel_charges}) by {user_name}. Paused for Purchase Executive verification. Remarks: {remarks or 'None'}"
         else:
-            # 🎯 FIX #5: Master PO Status mapping - Order closed if fully delivered and paid
             if is_fully_paid:
                 ticket.status = "Closed / Completed"
                 action = "Material Delivered & Order Closed"
                 detail_text = f"100% Goods verified at site by {user_name}. Order is fully paid and delivered. Closed/Completed."
+            elif ticket.status in ["Balance Pending PM Approval", "Balance Approved - Sent to Accounts", "PI Pending PM Approval", "PI Approved - Sent to Accounts"]:
+                # Preserve active payment approval status while recording clean GRN
+                action = "Material Delivered & Clean GRN Verified"
+                detail_text = f"100% Goods verified at site by {user_name} while payment clearance ({ticket.status}) is in progress."
             else:
                 ticket.status = "Delivered - GRN Logged"
                 action = "Material Delivered & Clean GRN Verified"
@@ -2950,7 +3905,6 @@ def get_director_analytics_summary(db: Session = Depends(get_db)):
     pm_spend_map = {}
     project_spend_map = {}
     
-    # 1. Process Material Requisitions & Vendor Purchase Orders
     for quote, item, ticket in winning_data:
         amount = float(quote.net_amount_payable or quote.total_amount or quote.base_total_value or 0)
         total_spend += amount
@@ -2996,12 +3950,10 @@ def get_director_analytics_summary(db: Session = Depends(get_db)):
         project_spend_map[p_code]["total_spend"] += amount
         project_spend_map[p_code]["ticket_count"].add(ticket.ticket_number)
         
-        # 🎯 Project-specific category aggregation
         project_spend_map[p_code]["category_breakdown"][cat_key] = (
             project_spend_map[p_code]["category_breakdown"].get(cat_key, 0.0) + amount
         )
 
-    # 2. 🎯 Process Employee & Vendor Site Expense Claims (Excluding Rejected)
     all_expense_claims = db.query(models.ExpenseClaim).filter(
         models.ExpenseClaim.status != "Rejected by PM"
     ).all()
@@ -3087,7 +4039,7 @@ def get_director_analytics_summary(db: Session = Depends(get_db)):
     }
 
 # =====================================================================
-# 🎯 UPDATED: EMPLOYEE & VENDOR SITE EXPENSE + PM APPROVAL + RECOVERY
+# 🎯 EMPLOYEE & VENDOR SITE EXPENSE + PM APPROVAL + RECOVERY
 # =====================================================================
 def serialize_expense_claim(db: Session, c):
     meta = resolve_expense_metadata(db, c)
@@ -3170,7 +4122,6 @@ async def submit_site_expense_claim(
         if pm_u:
             project_manager_name = pm_u.name
 
-    # 🎯 Mandatory PM Approval Gate: route to "Pending PM Approval" whenever a PM is assigned (or by default for site claims)
     initial_status = "Pending PM Approval"
 
     new_claim = models.ExpenseClaim(
@@ -3185,7 +4136,6 @@ async def submit_site_expense_claim(
         status=initial_status
     )
 
-    # Set optional Update #1 fields via ORM if present on models.ExpenseClaim
     optional_fields = {
         "expense_type": expense_type or "Employee",
         "project_name": project_name,
@@ -3205,7 +4155,6 @@ async def submit_site_expense_claim(
     db.commit()
     db.refresh(new_claim)
 
-    # Also persist via SQL in case models.py hasn't added the new ORM columns yet
     try:
         table_name = getattr(models.ExpenseClaim, "__tablename__", "expense_claims")
         db.execute(
@@ -3234,7 +4183,6 @@ async def submit_site_expense_claim(
         db.rollback()
         logger.warning(f"Optional expense column SQL update skipped: {str(e)}")
 
-    # Notify Project Manager by email
     if pm_id_int:
         pm_user = db.query(models.User).filter(models.User.id == pm_id_int).first()
         if pm_user and pm_user.email:
@@ -3252,7 +4200,6 @@ async def submit_site_expense_claim(
 
 @app.get("/api/expenses/pending-pm/{pm_id}", response_model=List[dict])
 def get_pending_pm_expense_claims(pm_id: int, db: Session = Depends(get_db)):
-    """Return site employee & vendor expenses awaiting Project Manager approval."""
     claims = db.query(models.ExpenseClaim).filter(
         models.ExpenseClaim.status == "Pending PM Approval"
     ).order_by(models.ExpenseClaim.created_at.desc()).all()
@@ -3268,7 +4215,6 @@ def get_pending_pm_expense_claims(pm_id: int, db: Session = Depends(get_db)):
         serialized = serialize_expense_claim(db, c)
         c_pm_id = serialized.get("assigned_pm_id")
         if c_pm_id is None:
-            # Unassigned legacy claim: show if project belongs to this PM or show to any PM
             if not pm_projects or c.project_code in pm_projects:
                 result.append(serialized)
         elif int(c_pm_id) == int(pm_id):
@@ -3387,11 +4333,6 @@ def get_invoice_and_recovery_queues(
     user_role: Optional[str] = None,
     db: Session = Depends(get_db)
 ):
-    """
-    Client Invoice & Recovery Ledger:
-    - Project Manager only sees claims belonging to their own projects.
-    - Invoice Team, Accounts, Purchase, Director, and Admin see all claims.
-    """
     pending_invoicing = db.query(models.ExpenseClaim).filter(
         models.ExpenseClaim.status == "Paid to Employee",
         models.ExpenseClaim.is_billable_to_client == True
@@ -3419,21 +4360,12 @@ def get_invoice_and_recovery_queues(
             )
         return True
 
-    inv_list = []
-    for c in pending_invoicing:
-        sc = serialize_expense_claim(db, c)
-        if allow_for_user(sc):
-            inv_list.append(sc)
-
-    rec_list = []
-    for c in pending_recovery:
-        sc = serialize_expense_claim(db, c)
-        if allow_for_user(sc):
-            rec_list.append(sc)
+    inv_list = [serialize_expense_claim(db, c) for c in pending_invoicing]
+    rec_list = [serialize_expense_claim(db, c) for c in pending_recovery]
 
     return {
-        "pending_invoicing": inv_list,
-        "pending_recovery": rec_list
+        "pending_invoicing": [sc for sc in inv_list if allow_for_user(sc)],
+        "pending_recovery": [sc for sc in rec_list if allow_for_user(sc)]
     }
 
 @app.get("/api/expenses/all", response_model=List[dict])
@@ -3442,7 +4374,6 @@ def get_all_expense_claims_for_ledger(
     user_role: Optional[str] = None,
     db: Session = Depends(get_db)
 ):
-    """Full expense ledger endpoint for Master PO Ledger & Corporate Reimbursement Excel Export."""
     claims = db.query(models.ExpenseClaim).order_by(models.ExpenseClaim.created_at.desc()).all()
     pm_projects = set()
     if user_role == "Project Manager" and user_id:
@@ -3461,6 +4392,15 @@ def get_all_expense_claims_for_ledger(
         else:
             result.append(sc)
     return result
+
+@app.get("/api/expenses/project-ledger", response_model=List[dict])
+def get_project_ledger_alias(
+    user_id: Optional[int] = None,
+    user_role: Optional[str] = None,
+    db: Session = Depends(get_db)
+):
+    """Backward-compatible alias for MasterPOLedgerDesk."""
+    return get_all_expense_claims_for_ledger(user_id=user_id, user_role=user_role, db=db)
 
 class GenerateClientInvoicePayload(BaseModel):
     client_invoice_no: str
@@ -3490,7 +4430,7 @@ def mark_client_funds_recovered(claim_id: int, db: Session = Depends(get_db)):
     return {"message": "Funds successfully recovered from client. Loop closed."}
 
 # =====================================================================
-# 🕒 APSCHEDULER: AUTOMATED LEASE & BILLING NOTIFICATIONS
+# 🕒 APSCHEDULER: AUTOMATED LEASE & 5-DAY MILESTONE NOTIFICATIONS
 # =====================================================================
 def check_upcoming_lease_billings():
     db = SessionLocal()
@@ -3523,6 +4463,7 @@ def check_upcoming_lease_billings():
                         project_name=ticket.project_name,
                         status="Action Required: Renew or Process Payment"
                     )
+
         # 2. Check for Hard Contract Expiry 3 days out
         target_expiry_date = today + timedelta(days=3)
         expiring_contracts = db.query(models.PurchaseOrder, models.MaterialTicket, models.Quotation)\
@@ -3545,15 +4486,34 @@ def check_upcoming_lease_billings():
                     project_name=ticket.project_name,
                     status="URGENT: Review Renewal Options"
                 )
+
+        # 3. 🎯 Check for 5-Day Pre-Due Milestone Balance Payments (Independent of GRN)
+        due_alerts = get_milestone_balance_due_alerts(db)
+        purchase_execs = db.query(models.User).filter(
+            models.User.role == "Purchase Executive",
+            models.User.is_active == True
+        ).all()
+        for alert_item in due_alerts:
+            if 0 <= int(alert_item["days_left"]) <= 5 and not alert_item["pm_approval_requested"]:
+                for pe in purchase_execs:
+                    if pe.email:
+                        send_workflow_email(
+                            recipient_email=pe.email,
+                            recipient_name=pe.name,
+                            subject=f"5-Day Payment Clause Alert: {alert_item['po_number']} Balance Due on {alert_item['due_date']}",
+                            ticket_number=alert_item["po_number"],
+                            project_name=alert_item["project_name"],
+                            status=f"Pending Balance ₹{alert_item['remaining_balance']:,.2f} ({alert_item['days_left']} days left) — Forward to PM"
+                        )
     except Exception as e:
-        logger.error(f"Automated Lease Check Failed: {str(e)}")
+        logger.error(f"Automated Lease & Milestone Check Failed: {str(e)}")
     finally:
         db.close()
 
 # Start Schema Auto-Migration & Background Scheduler when FastAPI boots up
 @app.on_event("startup")
 def start_scheduler():
-    ensure_expense_claim_columns()
+    ensure_system_schema()
     scheduler = BackgroundScheduler()
     # Runs once a day at 9:00 AM IST
     scheduler.add_job(check_upcoming_lease_billings, 'cron', hour=9, minute=0)

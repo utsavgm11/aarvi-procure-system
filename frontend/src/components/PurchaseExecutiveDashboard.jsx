@@ -4,10 +4,10 @@ import axios from 'axios';
 import { 
   ShoppingCart, FileCheck, CheckCircle2, Clock, Trash2, Send, Plus, 
   Download, Edit3, FileText, AlertCircle, ShieldAlert, Truck, ExternalLink, 
-  MessageSquare, X, AlertOctagon, Paperclip, Save, Check, AlertTriangle
+  MessageSquare, X, AlertOctagon, Paperclip, Save, Check, AlertTriangle,
+  Layers, BellRing, Calendar, PackageCheck, History
 } from 'lucide-react';
-import { Card, Button, StatusBadge } from './ui/SharedUI';
-
+import { Card, Button, StatusBadge, Input } from './ui/SharedUI';
 // 🎯 REQUIRED ASSETS FOR DOCUMENT RENDERING
 import aarviLogo from '../assets/logo.png';
 import Letterhead from '../assets/letter_head.jpg';
@@ -16,10 +16,12 @@ const API_BASE_URL = "https://aarvi-procure-system.onrender.com/api";
 
 export default function PurchaseExecutiveDashboard({ currentUser }) {
   const storedSession = localStorage.getItem('aarvi_session') || sessionStorage.getItem('aarvi_session');
-  const activeUser = storedSession ? JSON.parse(storedSession) : {};
+  const activeUser = currentUser || (storedSession ? JSON.parse(storedSession) : {});
+  const currentUserId = activeUser.id || null;
   const currentUserName = activeUser.name || "Purchase Executive";
   const currentUserRole = activeUser.role || "Purchase Executive";
-  const [activeTab, setActiveTab] = useState('sourcing');
+
+  const [activeTab, setActiveTab] = useState('sourcing'); // 'sourcing' | 'arc_vault' | 'balance_alerts' | 'history'
   
   // Sourcing State
   const [sourcingTickets, setSourcingTickets] = useState([]);
@@ -41,12 +43,49 @@ export default function PurchaseExecutiveDashboard({ currentUser }) {
   const [loading, setLoading] = useState(false);
   const [saveLoading, setSaveLoading] = useState(false);
   const [alert, setAlert] = useState(null);
-
   const [usageEscalateRemarks, setUsageEscalateRemarks] = useState('');
   const [vendors, setVendors] = useState([]);
   
-  // 🎯 NEW: Self-Learning Material Types State
+  // 🎯 Self-Learning Material Types State
   const [dynamicMaterialTypes, setDynamicMaterialTypes] = useState(['Consumable', 'Asset']);
+
+  // =========================================================================
+  // 🎯 UPDATE #2A: ANNUAL RATE CONTRACTS (ARC VAULT & OPTION A DRAWDOWN)
+  // =========================================================================
+  const [arcContracts, setArcContracts] = useState([]);
+  const [selectedArcForLogs, setSelectedArcForLogs] = useState(null);
+  const [arcDrawdownLogs, setArcDrawdownLogs] = useState([]);
+  const [arcForm, setArcForm] = useState({
+    vendor_name: '',
+    vendor_address: '',
+    vendor_contact: '',
+    vendor_email: '',
+    product_description: '',
+    make_brand: '',
+    unit_price: '',
+    gst_percentage: 18,
+    total_quantity: '',
+    valid_from: new Date().toISOString().split('T')[0],
+    valid_until: new Date(new Date().setFullYear(new Date().getFullYear() + 1)).toISOString().split('T')[0],
+    payment_terms: '100% against Invoice on ARC Drawdown',
+    advance_percentage: 0,
+    balance_due_days: 30,
+    remarks: ''
+  });
+  const [arcContractFile, setArcContractFile] = useState(null);
+
+  // Per-item ARC Drawdown selection inside Sourcing Hub: { [item_index]: { arc_id, invoice_no, invoice_date, remarks, file } }
+  const [itemArcSelections, setItemArcSelections] = useState({});
+  const [arcSubmittingItem, setArcSubmittingItem] = useState(null);
+
+  // =========================================================================
+  // 🎯 UPDATE #2B: 5-DAY MILESTONE BALANCE DUE ALERTS & PM APPROVAL PACKET
+  // =========================================================================
+  const [balanceAlerts, setBalanceAlerts] = useState([]);
+  const [showFiveDayPopup, setShowFiveDayPopup] = useState(false);
+  const [popupDismissed, setPopupDismissed] = useState(false);
+  const [balancePacketForms, setBalancePacketForms] = useState({}); // { [po_number]: { invoice_no, remarks, file } }
+  const [balancePacketSubmitting, setBalancePacketSubmitting] = useState(null);
 
   const fetchVendorsAndTypes = useCallback(async () => {
     try {
@@ -58,6 +97,32 @@ export default function PurchaseExecutiveDashboard({ currentUser }) {
       }
     } catch (err) { console.error("Failed to load vendor directory or types", err); }
   }, []);
+
+  const fetchArcContracts = useCallback(async () => {
+    try {
+      const res = await axios.get(`${API_BASE_URL}/arc-contracts`);
+      if (Array.isArray(res.data)) {
+        setArcContracts(res.data);
+      }
+    } catch (err) {
+      console.debug("ARC contracts endpoint idle or empty", err);
+    }
+  }, []);
+
+  const fetchMilestoneBalanceAlerts = useCallback(async () => {
+    try {
+      const res = await axios.get(`${API_BASE_URL}/purchase-orders/milestone-due-alerts`);
+      const list = Array.isArray(res.data) ? res.data : [];
+      setBalanceAlerts(list);
+      // Trigger 5-day warning pop-up automatically if any pending balance has <= 5 days left
+      const urgent = list.filter(a => Number(a.days_left) <= 5 && !a.pm_approval_requested);
+      if (urgent.length > 0 && !popupDismissed) {
+        setShowFiveDayPopup(true);
+      }
+    } catch (err) {
+      console.debug("Milestone balance alerts sync idle", err);
+    }
+  }, [popupDismissed]);
 
   const fetchPendingSourcing = useCallback(async () => {
     setLoading(true);
@@ -86,12 +151,16 @@ export default function PurchaseExecutiveDashboard({ currentUser }) {
 
   useEffect(() => {
     let isMounted = true;
-    if (activeTab === 'sourcing') setTimeout(() => { 
-      if (isMounted) { fetchPendingSourcing(); fetchVendorsAndTypes(); } 
+    setTimeout(() => {
+      if (!isMounted) return;
+      fetchVendorsAndTypes();
+      fetchArcContracts();
+      fetchMilestoneBalanceAlerts();
+      if (activeTab === 'sourcing') fetchPendingSourcing();
+      if (activeTab === 'history') fetchHistory();
     }, 0);
-    if (activeTab === 'history') setTimeout(() => { if (isMounted) fetchHistory(); }, 0);
     return () => { isMounted = false; };
-  }, [activeTab, fetchPendingSourcing, fetchHistory, fetchVendorsAndTypes]);
+  }, [activeTab, fetchPendingSourcing, fetchHistory, fetchVendorsAndTypes, fetchArcContracts, fetchMilestoneBalanceAlerts]);
 
   const switchTab = (tab) => {
     setActiveTab(tab);
@@ -100,9 +169,32 @@ export default function PurchaseExecutiveDashboard({ currentUser }) {
     setAlert(null);
   };
 
+  // Active, unexpired ARC contracts with positive balance
+  const activeValidArcs = arcContracts.filter(arc => {
+    const rem = Number(arc.remaining_quantity || 0);
+    const todayStr = new Date().toISOString().split('T')[0];
+    const notExpired = !arc.valid_until || arc.valid_until >= todayStr;
+    return arc.is_active !== false && rem > 0 && notExpired;
+  });
+
+  const buildStructuredPaymentTermsText = (advPct, balDays) => {
+    const adv = parseFloat(advPct) || 0;
+    const days = parseInt(balDays) || 0;
+    if (adv >= 100) return "100% Advance Payment";
+    if (adv > 0 && days > 0) {
+      const remPct = Math.max(0, 100 - adv);
+      return `${adv}% Advance & ${remPct}% Balance within ${days} Days`;
+    }
+    if (adv === 0 && days > 0) {
+      return `100% Payment within ${days} Days`;
+    }
+    return "100% Payment on Delivery";
+  };
+
   const openSourcingTicket = async (ticket) => {
     setSelectedTicket(ticket);
     setQuotes({});
+    setItemArcSelections({});
     setAlert(null);
     setUsageEscalateRemarks('');
     try {
@@ -124,6 +216,9 @@ export default function PurchaseExecutiveDashboard({ currentUser }) {
           gst_percentage: 18,
           total_amount: 0,
           net_amount_payable: 0,
+          advance_percentage: '',
+          balance_due_days: '',
+          payment_terms: '100% Payment on Delivery',
           security_deposit_amount: '',
           billing_trigger_date: '5',
           contract_tenure_months: '12', 
@@ -217,6 +312,20 @@ export default function PurchaseExecutiveDashboard({ currentUser }) {
     });
   };
 
+  const handleMilestoneTermsChange = (itemIndex, quoteIndex, newAdvPct, newBalDays) => {
+    const autoTerms = buildStructuredPaymentTermsText(newAdvPct, newBalDays);
+    setQuotes(prev => {
+      const updatedItemQuotes = [...prev[itemIndex]];
+      updatedItemQuotes[quoteIndex] = {
+        ...updatedItemQuotes[quoteIndex],
+        advance_percentage: newAdvPct,
+        balance_due_days: newBalDays,
+        payment_terms: autoTerms
+      };
+      return { ...prev, [itemIndex]: updatedItemQuotes };
+    });
+  };
+
   const handleAmountChange = (itemIndex, quoteIndex, newUnit, newGst, qty) => {
     const unitVal = parseFloat(newUnit) || 0;
     const gstVal = parseFloat(newGst) || 0;
@@ -280,6 +389,9 @@ export default function PurchaseExecutiveDashboard({ currentUser }) {
         gst_percentage: 18,
         total_amount: 0,
         net_amount_payable: 0,
+        advance_percentage: '',
+        balance_due_days: '',
+        payment_terms: '100% Payment on Delivery',
         security_deposit_amount: '', 
         billing_trigger_date: '5', 
         contract_tenure_months: '12',
@@ -320,6 +432,9 @@ export default function PurchaseExecutiveDashboard({ currentUser }) {
             gst_percentage: parseFloat(q.gst_percentage) || 18,
             total_amount: parseFloat(q.net_amount_payable) || 0,
             net_amount_payable: parseFloat(q.net_amount_payable) || 0,
+            payment_terms: q.payment_terms || "100% Payment on Delivery",
+            advance_percentage: parseFloat(q.advance_percentage) || 0,
+            balance_due_days: parseInt(q.balance_due_days) || 0,
             time_of_delivery: q.time_of_delivery || "Standard",
             delivery_address: q.delivery_address || "",
             site_contact_person: q.site_contact_person || "",
@@ -361,6 +476,177 @@ export default function PurchaseExecutiveDashboard({ currentUser }) {
     }
   };
 
+  // 🎯 CREATE NEW ARC CONTRACT IN VAULT
+  const handleCreateArcContract = async (e) => {
+    e.preventDefault();
+    if (!arcForm.vendor_name || !arcForm.product_description || !arcForm.unit_price || !arcForm.total_quantity) {
+      return setAlert({ type: 'error', message: 'Vendor, Product Name, Fixed Unit Rate, and Contracted Quantity are required.' });
+    }
+    setLoading(true);
+    setAlert(null);
+    try {
+      const formData = new FormData();
+      formData.append('vendor_name', arcForm.vendor_name);
+      formData.append('vendor_address', arcForm.vendor_address || '');
+      formData.append('vendor_contact', arcForm.vendor_contact || '');
+      formData.append('vendor_email', arcForm.vendor_email || '');
+      formData.append('product_description', arcForm.product_description);
+      formData.append('make_brand', arcForm.make_brand || '');
+      formData.append('unit_price', parseFloat(arcForm.unit_price));
+      formData.append('gst_percentage', parseFloat(arcForm.gst_percentage) || 18);
+      formData.append('total_quantity', parseInt(arcForm.total_quantity));
+      formData.append('valid_from', arcForm.valid_from);
+      formData.append('valid_until', arcForm.valid_until);
+      formData.append('payment_terms', arcForm.payment_terms || '100% against Invoice on ARC Drawdown');
+      formData.append('advance_percentage', parseFloat(arcForm.advance_percentage) || 0);
+      formData.append('balance_due_days', parseInt(arcForm.balance_due_days) || 0);
+      formData.append('remarks', arcForm.remarks || '');
+      formData.append('created_by', currentUserName);
+      if (arcContractFile) formData.append('file', arcContractFile);
+
+      const res = await axios.post(`${API_BASE_URL}/arc-contracts`, formData, {
+        headers: { 'Content-Type': 'multipart/form-data' }
+      });
+
+      setAlert({
+        type: 'success',
+        message: `Annual Rate Contract ${res.data.arc_number} created (${arcForm.total_quantity} units locked @ ₹${arcForm.unit_price}/unit)!`
+      });
+
+      setArcForm({
+        vendor_name: '',
+        vendor_address: '',
+        vendor_contact: '',
+        vendor_email: '',
+        product_description: '',
+        make_brand: '',
+        unit_price: '',
+        gst_percentage: 18,
+        total_quantity: '',
+        valid_from: new Date().toISOString().split('T')[0],
+        valid_until: new Date(new Date().setFullYear(new Date().getFullYear() + 1)).toISOString().split('T')[0],
+        payment_terms: '100% against Invoice on ARC Drawdown',
+        advance_percentage: 0,
+        balance_due_days: 30,
+        remarks: ''
+      });
+      setArcContractFile(null);
+      const fileEl = document.getElementById('arcFileInput');
+      if (fileEl) fileEl.value = '';
+      fetchArcContracts();
+    } catch (err) {
+      setAlert({ type: 'error', message: err.response?.data?.detail || 'Failed to register ARC contract.' });
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  // 🎯 VIEW ARC DRAWDOWN HISTORY LOGS
+  const openArcDrawdownHistory = async (arc) => {
+    setSelectedArcForLogs(arc);
+    setArcDrawdownLogs([]);
+    try {
+      const res = await axios.get(`${API_BASE_URL}/arc-contracts/${arc.id}/drawdowns`);
+      setArcDrawdownLogs(Array.isArray(res.data) ? res.data : []);
+    } catch (err) {
+      console.error("Failed to load ARC drawdown logs", err);
+    }
+  };
+
+  // 🎯 OPTION A: EXECUTE DIRECT ARC DRAWDOWN FROM SOURCING HUB (SKIPS FULL PO CYCLE)
+  const handleExecuteArcDrawdown = async (item) => {
+    const sel = itemArcSelections[item.item_index] || {};
+    if (!sel.arc_id) {
+      return setAlert({ type: 'error', message: 'Please select an active ARC contract first.' });
+    }
+    const chosenArc = arcContracts.find(a => String(a.id) === String(sel.arc_id));
+    if (!chosenArc) return;
+
+    const reqQty = parseInt(item.quantity) || 1;
+    if (reqQty > Number(chosenArc.remaining_quantity || 0)) {
+      return setAlert({
+        type: 'error',
+        message: `Insufficient ARC balance! Requested ${reqQty}, but only ${chosenArc.remaining_quantity} left on ${chosenArc.arc_number}.`
+      });
+    }
+
+    setArcSubmittingItem(item.item_index);
+    setAlert(null);
+    try {
+      const formData = new FormData();
+      formData.append('arc_id', chosenArc.id);
+      formData.append('item_index', item.item_index);
+      formData.append('quantity_drawn', reqQty);
+      formData.append('user_name', currentUserName);
+      formData.append('invoice_no', sel.invoice_no || '');
+      formData.append('invoice_date', sel.invoice_date || '');
+      formData.append('remarks', sel.remarks || `Fulfilled via ARC ${chosenArc.arc_number}`);
+      if (sel.file) formData.append('file', sel.file);
+
+      const res = await axios.post(
+        `${API_BASE_URL}/requisitions/${selectedTicket.ticket_number}/arc-drawdown`,
+        formData,
+        { headers: { 'Content-Type': 'multipart/form-data' } }
+      );
+
+      setAlert({
+        type: 'success',
+        message: `${res.data.message || 'ARC Drawdown executed!'} Remaining Contract Balance: ${res.data.remaining_quantity} units.`
+      });
+
+      fetchArcContracts();
+
+      if (res.data.ticket_completed_sourcing) {
+        setSelectedTicket(null);
+        fetchPendingSourcing();
+      } else {
+        // Refresh remaining items on ticket if multi-row
+        openSourcingTicket(selectedTicket);
+      }
+    } catch (err) {
+      setAlert({
+        type: 'error',
+        message: err.response?.data?.detail || 'Failed to execute ARC drawdown.'
+      });
+    } finally {
+      setArcSubmittingItem(null);
+    }
+  };
+
+  // 🎯 SEND PENDING MILESTONE BALANCE TO PROJECT MANAGER WITH PAYMENT HISTORY & DOCS
+  const handleSendBalanceToPM = async (alertItem) => {
+    const form = balancePacketForms[alertItem.po_number] || {};
+    setBalancePacketSubmitting(alertItem.po_number);
+    setAlert(null);
+    try {
+      const formData = new FormData();
+      formData.append('user_name', currentUserName);
+      formData.append('invoice_no', form.invoice_no || alertItem.invoice_no || '');
+      formData.append('remarks', form.remarks || `Pending ${alertItem.remaining_pct || 50}% balance due on ${alertItem.due_date}. Submitted with payment history for PM clearance.`);
+      if (form.file) formData.append('file', form.file);
+
+      await axios.post(
+        `${API_BASE_URL}/purchase-orders/${alertItem.po_number}/request-balance-pm-approval`,
+        formData,
+        { headers: { 'Content-Type': 'multipart/form-data' } }
+      );
+
+      setAlert({
+        type: 'success',
+        message: `Pending balance packet for ${alertItem.po_number} dispatched to Project Manager with full payment history & documents!`
+      });
+      setShowFiveDayPopup(false);
+      fetchMilestoneBalanceAlerts();
+    } catch (err) {
+      setAlert({
+        type: 'error',
+        message: err.response?.data?.detail || 'Failed to route pending balance packet to Project Manager.'
+      });
+    } finally {
+      setBalancePacketSubmitting(null);
+    }
+  };
+
   const handleVariableUsageDecision = async (actionDecision) => {
     if (actionDecision === 'ESCALATE' && !usageEscalateRemarks.trim()) {
       setAlert({ type: 'error', message: 'You must provide remarks to the Project Manager when escalating.' });
@@ -384,7 +670,7 @@ export default function PurchaseExecutiveDashboard({ currentUser }) {
     }
   };
 
-  // 🎯 FIX #2: Updated UI Context Settings to include SUBSCRIPTION
+  // 🎯 Contextual UI Settings including SUBSCRIPTION
   const getContextualUiSettings = () => {
     const category = selectedTicket?.category || selectedHistoryTicket?.category || 'GOODS';
     
@@ -435,6 +721,7 @@ export default function PurchaseExecutiveDashboard({ currentUser }) {
         };
     }
   };
+
   const ui = getContextualUiSettings();
 
   const handlePrintToPDF = () => {
@@ -503,6 +790,7 @@ export default function PurchaseExecutiveDashboard({ currentUser }) {
   const primaryLine = historyPoItems[0] || {};
   const currentYear = new Date().getFullYear();
   const nextYear = currentYear + 1;
+  const urgentAlerts = balanceAlerts.filter(a => Number(a.days_left) <= 5 && !a.pm_approval_requested);
 
   return (
     <div className="space-y-6 pb-12 sm:px-2 md:px-4 lg:px-0">
@@ -511,6 +799,85 @@ export default function PurchaseExecutiveDashboard({ currentUser }) {
       <datalist id="dynamic-material-types">
         {dynamicMaterialTypes.map((type, idx) => <option key={idx} value={type} />)}
       </datalist>
+
+      <datalist id="arc-vendor-master-list">
+        {vendors.map(v => <option key={v.id} value={v.name} />)}
+      </datalist>
+
+      {/* 🎯 5-DAY PRE-DUE MILESTONE PAYMENT ALERT POP-UP MODAL */}
+      {showFiveDayPopup && urgentAlerts.length > 0 && (
+        <div className="fixed inset-0 z-[110] bg-slate-900/75 backdrop-blur-sm flex items-center justify-center p-4 animate-in fade-in duration-200 print:hidden">
+          <div className="bg-white rounded-2xl shadow-2xl max-w-2xl w-full border-2 border-amber-400 overflow-hidden">
+            <div className="bg-amber-500 p-4 text-white flex justify-between items-center">
+              <div className="flex items-center gap-2.5">
+                <BellRing size={20} className="animate-bounce" />
+                <div>
+                  <h3 className="font-black text-sm uppercase tracking-wider"> Payment Clause Alert — 5-Day Balance Window!</h3>
+                  <p className="text-[11px] text-amber-50 font-medium">
+                    Pending milestone balance is approaching its due date (runs independent of GRN). Forward to PM for Accounts clearance.
+                  </p>
+                </div>
+              </div>
+              <button
+                onClick={() => { setShowFiveDayPopup(false); setPopupDismissed(true); }}
+                className="bg-white/20 hover:bg-white/30 p-1.5 rounded-full text-white"
+              >
+                <X size={16} />
+              </button>
+            </div>
+
+            <div className="p-5 space-y-3 max-h-[65vh] overflow-y-auto custom-scrollbar">
+              {urgentAlerts.map((item) => (
+                <div key={item.po_number} className="p-4 rounded-xl border border-amber-200 bg-amber-50/40 flex flex-col sm:flex-row justify-between sm:items-center gap-3">
+                  <div className="space-y-1">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="font-mono font-black text-[#2c2a57] text-sm">{item.po_number}</span>
+                      <span className={`text-[10px] font-black uppercase px-2 py-0.5 rounded-full ${Number(item.days_left) <= 0 ? 'bg-rose-600 text-white' : 'bg-amber-500 text-white'}`}>
+                        {Number(item.days_left) < 0 ? `Overdue by ${Math.abs(item.days_left)}d` : `${item.days_left} Days Left`}
+                      </span>
+                      <span className="text-[10px] font-bold bg-white border border-slate-200 text-slate-600 px-2 py-0.5 rounded">
+                        GRN Status: {item.ticket_status}
+                      </span>
+                    </div>
+                    <p className="text-xs font-bold text-slate-800">{item.vendor_name} • {item.project_code} — {item.project_name}</p>
+                    <p className="text-[11px] text-slate-600">
+                      Terms: <strong>{item.payment_terms}</strong> | Advance Paid: <strong className="text-emerald-700">₹{Number(item.disbursed_amount || 0).toLocaleString('en-IN')}</strong> | Pending Balance: <strong className="text-rose-600">₹{Number(item.remaining_balance || 0).toLocaleString('en-IN')}</strong> (Due: {item.due_date})
+                    </p>
+                  </div>
+                  <Button
+                    variant="primary"
+                    onClick={() => {
+                      setShowFiveDayPopup(false);
+                      setPopupDismissed(true);
+                      switchTab('balance_alerts');
+                    }}
+                    className="bg-[#2c2a57] hover:bg-slate-800 text-xs py-2 px-4 shrink-0"
+                  >
+                    Review & Send to PM
+                  </Button>
+                </div>
+              ))}
+            </div>
+
+            <div className="p-4 bg-slate-50 border-t border-slate-200 flex justify-end gap-2">
+              <Button variant="ghost" onClick={() => { setShowFiveDayPopup(false); setPopupDismissed(true); }} className="text-xs">
+                Remind Later
+              </Button>
+              <Button
+                variant="primary"
+                onClick={() => {
+                  setShowFiveDayPopup(false);
+                  setPopupDismissed(true);
+                  switchTab('balance_alerts');
+                }}
+                className="bg-amber-500 hover:bg-amber-600 text-xs"
+              >
+                Open Milestone Balance Queue ({urgentAlerts.length})
+              </Button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* 🎯 UNIVERSAL IN-APP DOCUMENT PREVIEW MODAL */}
       {previewDoc && (
@@ -538,6 +905,73 @@ export default function PurchaseExecutiveDashboard({ currentUser }) {
                 </div>
               ) : (
                 <iframe src={previewDoc.url} className="w-full h-full border-0" title="Document Preview" />
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* 🎯 ARC DRAWDOWN AUDIT MODAL */}
+      {selectedArcForLogs && (
+        <div
+          className="fixed inset-0 z-[100] bg-slate-900/70 backdrop-blur-sm flex items-center justify-center p-4 animate-in fade-in duration-200 print:hidden"
+          onClick={() => setSelectedArcForLogs(null)}
+        >
+          <div
+            className="bg-white rounded-2xl shadow-2xl max-w-2xl w-full border border-slate-200 overflow-hidden max-h-[85vh] flex flex-col"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="bg-[#2c2a57] p-4 text-white flex justify-between items-center">
+              <div className="flex items-center gap-2">
+                <History size={18} className="text-emerald-400" />
+                <div>
+                  <h3 className="font-extrabold text-sm uppercase tracking-wider">{selectedArcForLogs.arc_number} — Drawdown History</h3>
+                  <p className="text-[11px] text-slate-300">{selectedArcForLogs.product_description} • {selectedArcForLogs.vendor_name}</p>
+                </div>
+              </div>
+              <button onClick={() => setSelectedArcForLogs(null)} className="text-slate-300 hover:text-white bg-white/10 p-1.5 rounded-full">
+                <X size={16} />
+              </button>
+            </div>
+
+            <div className="p-5 overflow-y-auto custom-scrollbar space-y-3 flex-1">
+              <div className="grid grid-cols-3 gap-3 bg-slate-50 p-3 rounded-xl border border-slate-200 text-center">
+                <div>
+                  <span className="text-[10px] font-bold text-slate-400 uppercase block">Contracted Pool</span>
+                  <span className="font-mono font-black text-slate-800 text-sm">{selectedArcForLogs.total_quantity} Units</span>
+                </div>
+                <div>
+                  <span className="text-[10px] font-bold text-slate-400 uppercase block">Used / Drawn</span>
+                  <span className="font-mono font-black text-amber-600 text-sm">{selectedArcForLogs.total_quantity - selectedArcForLogs.remaining_quantity} Units</span>
+                </div>
+                <div>
+                  <span className="text-[10px] font-bold text-slate-400 uppercase block">Remaining Balance</span>
+                  <span className="font-mono font-black text-[#0b9c54] text-sm">{selectedArcForLogs.remaining_quantity} Units</span>
+                </div>
+              </div>
+
+              {arcDrawdownLogs.length === 0 ? (
+                <div className="p-8 text-center text-slate-400 text-xs border border-dashed border-slate-200 rounded-xl">
+                  No site drawdowns recorded against this ARC yet.
+                </div>
+              ) : (
+                arcDrawdownLogs.map((log, i) => (
+                  <div key={i} className="p-3 bg-white border border-slate-200 rounded-xl flex justify-between items-center text-xs">
+                    <div>
+                      <div className="flex items-center gap-2">
+                        <span className="font-mono font-black text-[#2c2a57]">{log.po_number || log.ticket_number}</span>
+                        <span className="text-[10px] font-bold bg-indigo-50 text-indigo-700 px-2 py-0.5 rounded">{log.project_code} — {log.project_name}</span>
+                      </div>
+                      <p className="text-[11px] text-slate-500 mt-1">
+                        By {log.created_by} on {log.created_at} {log.invoice_no ? `• Inv: ${log.invoice_no}` : ''}
+                      </p>
+                    </div>
+                    <div className="text-right">
+                      <span className="font-mono font-black text-rose-600 block">-{log.quantity_drawn} Units</span>
+                      <span className="font-mono text-[10px] text-slate-500">Bal: {log.balance_after}</span>
+                    </div>
+                  </div>
+                ))
               )}
             </div>
           </div>
@@ -606,16 +1040,35 @@ export default function PurchaseExecutiveDashboard({ currentUser }) {
       <div className="flex flex-col lg:flex-row justify-between items-start lg:items-center border-b border-slate-200 pb-5 gap-4 print:hidden">
         <div>
           <h1 className="text-xl md:text-2xl font-extrabold text-[#2c2a57] tracking-tight">Procurement Sourcing Hub</h1>
-          <p className="text-xs md:text-sm text-slate-500 font-medium mt-1">Attach competitive vendor bids and compile commercial comparison sheets</p>
+          <p className="text-xs md:text-sm text-slate-500 font-medium mt-1">Manage ARC fixed-rate drawdowns, milestone payment clauses, and competitive vendor bids</p>
         </div>
         
-        <div className="flex flex-wrap gap-1.5 bg-slate-100 p-1.5 rounded-xl border border-slate-200 w-full lg:w-auto">
-          <Button variant={activeTab === 'sourcing' ? 'primary' : 'ghost'} onClick={() => switchTab('sourcing')} className="text-[11px] md:text-xs py-2 px-3 flex-1 lg:flex-none whitespace-nowrap">
-            <ShoppingCart size={14} className="mr-1.5 inline" /> <span>Sourcing Inbox ({sourcingTickets.length})</span>
-          </Button>
-          <Button variant={activeTab === 'history' ? 'primary' : 'ghost'} onClick={() => switchTab('history')} className="text-[11px] md:text-xs py-2 px-3 flex-1 lg:flex-none whitespace-nowrap">
-            <FileCheck size={14} className="mr-1.5 inline" /> <span>Processing Ledger</span>
-          </Button>
+        <div className="w-full lg:w-auto overflow-x-auto pb-1 lg:pb-0">
+          <div className="flex gap-1.5 bg-slate-100 p-1.5 rounded-xl border border-slate-200 w-max min-w-full">
+            <Button variant={activeTab === 'sourcing' ? 'primary' : 'ghost'} onClick={() => switchTab('sourcing')} className="text-[11px] md:text-xs py-2 px-3 flex-1 whitespace-nowrap">
+              <ShoppingCart size={14} className="mr-1.5 inline" /> <span>Sourcing Inbox ({sourcingTickets.length})</span>
+            </Button>
+
+            <Button variant={activeTab === 'arc_vault' ? 'primary' : 'ghost'} onClick={() => switchTab('arc_vault')} className="text-[11px] md:text-xs py-2 px-3 flex-1 whitespace-nowrap">
+              <Layers size={14} className="mr-1.5 inline" /> <span>ARC Contract Vault ({activeValidArcs.length})</span>
+            </Button>
+
+            <Button variant={activeTab === 'balance_alerts' ? 'primary' : 'ghost'} onClick={() => switchTab('balance_alerts')} className="text-[11px] md:text-xs py-2 px-3 flex-1 whitespace-nowrap">
+              <BellRing size={14} className="mr-1.5 inline" />
+              <span>
+                Milestone Due Alerts
+                {balanceAlerts.length > 0 && (
+                  <span className={`ml-1.5 px-1.5 py-0.5 rounded-full text-[9px] text-white ${urgentAlerts.length > 0 ? 'bg-rose-600 animate-pulse' : 'bg-amber-500'}`}>
+                    {balanceAlerts.length}
+                  </span>
+                )}
+              </span>
+            </Button>
+
+            <Button variant={activeTab === 'history' ? 'primary' : 'ghost'} onClick={() => switchTab('history')} className="text-[11px] md:text-xs py-2 px-3 flex-1 whitespace-nowrap">
+              <FileCheck size={14} className="mr-1.5 inline" /> <span>Processing Ledger</span>
+            </Button>
+          </div>
         </div>
       </div>
 
@@ -626,7 +1079,9 @@ export default function PurchaseExecutiveDashboard({ currentUser }) {
         </div>
       )}
 
-      {/* VIEW A: ACTIVE SOURCING INBOX */}
+      {/* ============================================================== */}
+      {/* VIEW A: ACTIVE SOURCING INBOX (WITH OPTION A ARC DRAWDOWN)      */}
+      {/* ============================================================== */}
       {activeTab === 'sourcing' && (
         <div className="grid grid-cols-1 xl:grid-cols-12 gap-6 max-w-[1500px]">
           
@@ -645,7 +1100,7 @@ export default function PurchaseExecutiveDashboard({ currentUser }) {
                       <span className="font-mono text-[#2c2a57] font-black text-xs md:text-sm">{t.ticket_number}</span>
                       <span className={`text-[9px] font-black px-2 py-0.5 rounded uppercase ${t.category === 'GOODS' ? 'bg-blue-100 text-blue-700' : t.category === 'VEHICLE' ? 'bg-amber-100 text-amber-700' : 'bg-purple-100 text-purple-700'}`}>{t.category}</span>
                     </div>
-                    <p className="text-[11px] md:text-xs font-semibold text-slate-600 truncate mb-2">{t.project_name}</p>
+                    <p className="text-[11px] md:text-xs font-semibold text-slate-600 truncate mb-2">{t.project_code} — {t.project_name}</p>
                     
                     {isUsageIntercept ? (
                       <span className="text-[10px] font-black text-amber-700 bg-amber-50 border border-amber-200 px-2 py-1 rounded-md flex items-center gap-1.5 w-max shadow-3xs">
@@ -675,7 +1130,6 @@ export default function PurchaseExecutiveDashboard({ currentUser }) {
                         <p className="text-[11px] md:text-xs text-slate-500 font-mono mt-0.5">Ticket {selectedTicket.ticket_number} • Coordinator flagged extra usage on {selectedTicket.category}</p>
                       </div>
                     </div>
-
                     {historyLogs.find(l => l.action_taken === "Variable Usage Logged - Pending Verification") && (
                       <div className="bg-slate-50 p-4 rounded-xl border border-slate-200 text-sm space-y-2 mb-6">
                         <p className="font-bold text-slate-800">Coordinator Log details:</p>
@@ -684,7 +1138,6 @@ export default function PurchaseExecutiveDashboard({ currentUser }) {
                         </p>
                       </div>
                     )}
-
                     <div className="space-y-4">
                       <div className="w-full">
                         <label className="block text-[9px] md:text-[10px] font-bold text-slate-500 uppercase mb-1">Purchase Remark / Justification (Mandatory if Escalating)</label>
@@ -724,252 +1177,413 @@ export default function PurchaseExecutiveDashboard({ currentUser }) {
                         <div className="bg-indigo-900/10 p-2.5 rounded-lg text-[#2c2a57] shrink-0"><ShoppingCart size={18} /></div>
                         <div>
                           <h2 className="font-bold text-[#2c2a57] text-xs md:text-sm uppercase tracking-wider">{selectedTicket.category} Sourcing Specification Terminal</h2>
-                          <p className="text-[10px] md:text-xs text-slate-500 font-mono mt-0.5">{selectedTicket.ticket_number} • {selectedTicket.project_name}</p>
+                          <p className="text-[10px] md:text-xs text-slate-500 font-mono mt-0.5">{selectedTicket.ticket_number} • {selectedTicket.project_code} — {selectedTicket.project_name}</p>
                         </div>
                       </div>
                       <Button variant="success" onClick={handlePushToManagement} disabled={loading} className="text-xs py-2 shadow-sm w-full sm:w-auto">
-                        <Send size={14} className="mr-1.5 inline" /> <span>Submit Matrix</span>
+                        <Send size={14} className="mr-1.5 inline" /> <span>Submit Standard Bid Matrix</span>
                       </Button>
                     </Card>
                     
                     <div className="space-y-5">
-                      {items.map((item) => (
-                        <Card key={item.item_index} className="overflow-hidden border-slate-200 shadow-xs">
-                          <div className="bg-slate-50 border-b border-slate-200 p-3 md:p-4 flex flex-col md:flex-row justify-between md:items-center gap-3">
-                            <div>
-                              <div className="flex flex-wrap items-center gap-2 mb-1.5">
-                                <span className="bg-[#2c2a57] text-white text-[10px] font-black px-2 py-0.5 rounded font-mono">Row {item.item_index}</span>
-                                
-                                {/* EDITABLE QUANTITY BADGE */}
-                                <div className="flex items-center bg-[#0b9c54]/10 border border-[#0b9c54]/20 rounded px-1.5 py-0.5">
-                                  <label className="text-[9px] sm:text-[10px] text-[#0b9c54] font-bold uppercase tracking-wider mr-1.5">
-                                    Procure Qty:
-                                  </label>
+                      {items.map((item) => {
+                        const arcSel = itemArcSelections[item.item_index] || {};
+                        const selectedArcObj = activeValidArcs.find(a => String(a.id) === String(arcSel.arc_id));
+
+                        return (
+                          <Card key={item.item_index} className="overflow-hidden border-slate-200 shadow-xs">
+                            <div className="bg-slate-50 border-b border-slate-200 p-3 md:p-4 flex flex-col md:flex-row justify-between md:items-center gap-3">
+                              <div>
+                                <div className="flex flex-wrap items-center gap-2 mb-1.5">
+                                  <span className="bg-[#2c2a57] text-white text-[10px] font-black px-2 py-0.5 rounded font-mono">Row {item.item_index}</span>
+                                  
+                                  {/* EDITABLE QUANTITY BADGE */}
+                                  <div className="flex items-center bg-[#0b9c54]/10 border border-[#0b9c54]/20 rounded px-1.5 py-0.5">
+                                    <label className="text-[9px] sm:text-[10px] text-[#0b9c54] font-bold uppercase tracking-wider mr-1.5">
+                                      Procure Qty:
+                                    </label>
+                                    <input 
+                                      type="number" 
+                                      min="1"
+                                      value={item.quantity} 
+                                      onChange={(e) => handleItemQuantityChange(item.item_index, e.target.value)}
+                                      className="w-12 sm:w-16 bg-white border border-[#0b9c54]/30 rounded text-[10px] sm:text-xs font-black text-emerald-900 text-center outline-none focus:ring-1 focus:ring-[#0b9c54] transition-all"
+                                    />
+                                  </div>
+                                  
+                                  {/* 🎯 SMART SELF-LEARNING MATERIAL TYPE DROPDOWN */}
                                   <input 
-                                    type="number" 
-                                    min="1"
-                                    value={item.quantity} 
-                                    onChange={(e) => handleItemQuantityChange(item.item_index, e.target.value)}
-                                    className="w-12 sm:w-16 bg-white border border-[#0b9c54]/30 rounded text-[10px] sm:text-xs font-black text-emerald-900 text-center outline-none focus:ring-1 focus:ring-[#0b9c54] transition-all"
+                                    list="dynamic-material-types"
+                                    value={item.item_type || ''} 
+                                    onChange={(e) => handleItemClassificationChange(item.item_index, e.target.value)}
+                                    placeholder="Type or select..."
+                                    className="text-[10px] font-bold uppercase tracking-wider px-2 py-1 rounded border outline-none bg-slate-100 text-slate-700 border-slate-300 focus:border-[#2c2a57] transition-colors w-24 sm:w-32"
                                   />
                                 </div>
-                                
-                                {/* 🎯 SMART SELF-LEARNING MATERIAL TYPE DROPDOWN */}
-                                <input 
-                                  list="dynamic-material-types"
-                                  value={item.item_type || ''} 
-                                  onChange={(e) => handleItemClassificationChange(item.item_index, e.target.value)}
-                                  placeholder="Type or select..."
-                                  className="text-[10px] font-bold uppercase tracking-wider px-2 py-1 rounded border outline-none bg-slate-100 text-slate-700 border-slate-300 focus:border-[#2c2a57] transition-colors w-24 sm:w-32"
-                                />
+                                <h3 className="text-xs md:text-sm font-bold text-[#2c2a57] leading-tight mt-1">{item.product_description}</h3>
                               </div>
-                              <h3 className="text-xs md:text-sm font-bold text-[#2c2a57] leading-tight mt-1">{item.product_description}</h3>
                             </div>
-                          </div>
-                          
-                          <div className="p-3 sm:p-4 bg-white">
-                            <div className="grid grid-cols-1 gap-4">
-                              {(quotes[item.item_index] || []).map((quote, qIdx) => (
-                                <div key={qIdx} className="bg-slate-50/50 border border-slate-200 rounded-xl p-3 sm:p-5 relative group hover:border-slate-400 transition-all">
-                                  <button onClick={() => removeQuoteBox(item.item_index, qIdx)} className="absolute top-2 right-2 md:top-3 md:right-3 text-slate-400 hover:text-rose-600 transition-colors p-1"><Trash2 size={14} md:size={15} /></button>
-                                  <h4 className="text-[9px] md:text-[10px] font-black text-slate-400 uppercase tracking-widest mb-3">Option {qIdx + 1}</h4>
-                                  
-                                  <div className="space-y-4">
-                                    
-                                    <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+
+                            {/* ===================================================================== */}
+                            {/* 🎯 OPTION A: DIRECT FULFILLMENT VIA ACTIVE ANNUAL RATE CONTRACT (ARC) */}
+                            {/* ===================================================================== */}
+                            {activeValidArcs.length > 0 && (
+                              <div className="bg-emerald-50/70 border-b border-emerald-200 p-3 sm:p-4 space-y-3">
+                                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                                  <div className="flex items-center gap-2">
+                                    <PackageCheck size={16} className="text-[#0b9c54] shrink-0" />
+                                    <span className="text-[11px] font-black uppercase tracking-wider text-emerald-900">
+                                      Fast-Track: Fulfill via Active Annual Rate Contract (Skips Full PO Cycle)
+                                    </span>
+                                  </div>
+                                  <select
+                                    value={arcSel.arc_id || ''}
+                                    onChange={(e) => setItemArcSelections(prev => ({
+                                      ...prev,
+                                      [item.item_index]: { ...(prev[item.item_index] || {}), arc_id: e.target.value }
+                                    }))}
+                                    className="bg-white border border-emerald-300 rounded-lg px-3 py-1.5 text-xs font-bold text-slate-800 outline-none focus:border-[#0b9c54] sm:w-96"
+                                  >
+                                    <option value="">-- Or Use Standard 3-Quote Sourcing Below --</option>
+                                    {activeValidArcs.map(arc => (
+                                      <option key={arc.id} value={arc.id}>
+                                        {arc.arc_number} • {arc.product_description} ({arc.vendor_name}) — {arc.remaining_quantity}/{arc.total_quantity} Left @ ₹{arc.unit_price}
+                                      </option>
+                                    ))}
+                                  </select>
+                                </div>
+
+                                {selectedArcObj && (
+                                  <div className="bg-white border border-emerald-200 rounded-xl p-3.5 space-y-3 animate-in fade-in">
+                                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs bg-slate-50 p-2.5 rounded-lg border border-slate-200">
                                       <div>
-                                        <label className="block text-[9px] md:text-[10px] font-bold text-[#2c2a57] uppercase mb-1">Vendor Company Name</label>
-                                        <input 
-                                          list={`vendor-list-${item.item_index}-${qIdx}`}
-                                          type="text" 
-                                          value={quote.vendor_name} 
-                                          onChange={(e) => {
-                                            const selectedName = e.target.value;
-                                            handleQuoteChange(item.item_index, qIdx, 'vendor_name', selectedName);
-                                            
-                                            const matchedVendor = vendors.find(v => v.name === selectedName);
-                                            if (matchedVendor) {
-                                              handleQuoteChange(item.item_index, qIdx, 'vendor_address', matchedVendor.address || '');
-                                              handleQuoteChange(item.item_index, qIdx, 'vendor_contact', matchedVendor.contact_number || '');
-                                              handleQuoteChange(item.item_index, qIdx, 'vendor_email', matchedVendor.email || '');
-                                            }
-                                          }} 
-                                          placeholder="Type to search or enter new..." 
-                                          className="w-full bg-white border border-slate-300 rounded-lg px-3 py-2 text-[11px] md:text-xs outline-none focus:border-indigo-500 focus:ring-1 focus:ring-indigo-500 transition-all" 
-                                        />
-                                        <datalist id={`vendor-list-${item.item_index}-${qIdx}`}>
-                                          {vendors.map(v => <option key={v.id} value={v.name} />)}
-                                        </datalist>
+                                        <span className="text-[9px] font-bold text-slate-400 uppercase block">ARC Vendor</span>
+                                        <span className="font-bold text-slate-800">{selectedArcObj.vendor_name}</span>
                                       </div>
                                       <div>
-                                        <label className="block text-[9px] md:text-[10px] font-bold text-[#2c2a57] uppercase mb-1">Vendor Office Address</label>
-                                        <input type="text" value={quote.vendor_address} onChange={(e) => handleQuoteChange(item.item_index, qIdx, 'vendor_address', e.target.value)} placeholder="Full operating address..." className="w-full bg-white border border-slate-300 rounded-lg px-3 py-2 text-[11px] md:text-xs outline-none focus:border-indigo-500 focus:ring-1 transition-all" />
+                                        <span className="text-[9px] font-bold text-slate-400 uppercase block">Fixed Unit Rate</span>
+                                        <span className="font-mono font-black text-[#0b9c54]">₹{Number(selectedArcObj.unit_price).toLocaleString('en-IN')} (+{selectedArcObj.gst_percentage}% GST)</span>
+                                      </div>
+                                      <div>
+                                        <span className="text-[9px] font-bold text-slate-400 uppercase block">Pool Deduction</span>
+                                        <span className="font-mono font-black text-indigo-700">
+                                          {selectedArcObj.remaining_quantity} → {Math.max(0, selectedArcObj.remaining_quantity - (parseInt(item.quantity) || 1))} Left
+                                        </span>
+                                      </div>
+                                      <div>
+                                        <span className="text-[9px] font-bold text-slate-400 uppercase block">Call-Off Net Payable</span>
+                                        <span className="font-mono font-black text-slate-900">
+                                          ₹{(
+                                            (parseInt(item.quantity) || 1) *
+                                            Number(selectedArcObj.unit_price) *
+                                            (1 + Number(selectedArcObj.gst_percentage || 18) / 100)
+                                          ).toLocaleString('en-IN', { minimumFractionDigits: 2 })}
+                                        </span>
                                       </div>
                                     </div>
-                                    
-                                    <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+
+                                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                                       <div>
-                                        <label className="block text-[9px] md:text-[10px] font-bold text-[#2c2a57] uppercase mb-1">Vendor Phone/Cell</label>
-                                        <input type="text" value={quote.vendor_contact} onChange={(e) => handleQuoteChange(item.item_index, qIdx, 'vendor_contact', e.target.value)} placeholder="+91-987..." className="w-full bg-white border border-slate-300 rounded-lg px-3 py-2 text-[11px] md:text-xs outline-none focus:border-indigo-500 focus:ring-1 transition-all" />
-                                      </div>
-                                      <div>
-                                        <label className="block text-[9px] md:text-[10px] font-bold text-[#2c2a57] uppercase mb-1">Vendor Email ID</label>
-                                        <input type="email" value={quote.vendor_email} onChange={(e) => handleQuoteChange(item.item_index, qIdx, 'vendor_email', e.target.value)} placeholder="sales@vendor.com" className="w-full bg-white border border-slate-300 rounded-lg px-3 py-2 text-[11px] md:text-xs outline-none focus:border-indigo-500 focus:ring-1 transition-all" />
-                                      </div>
-                                      <div>
-                                        <label className="block text-[9px] md:text-[10px] font-bold text-[#0b9c54] uppercase mb-1">{ui.amountLabel} *</label>
-                                        <input 
-                                          type="number" 
-                                          value={quote.unit_price} 
-                                          onChange={(e) => handleAmountChange(item.item_index, qIdx, e.target.value, quote.gst_percentage, item.quantity)} 
-                                          placeholder="0.00" 
-                                          className="w-full bg-emerald-50 border border-emerald-300 rounded-lg px-3 py-2 text-[11px] md:text-xs font-bold text-emerald-900 outline-none focus:border-emerald-500 focus:ring-1 focus:ring-emerald-500 transition-all" 
+                                        <label className="block text-[9px] font-bold text-slate-500 uppercase mb-1">Vendor Invoice No. (Optional now)</label>
+                                        <input
+                                          type="text"
+                                          placeholder="e.g. INV-ARC-102"
+                                          value={arcSel.invoice_no || ''}
+                                          onChange={(e) => setItemArcSelections(prev => ({
+                                            ...prev,
+                                            [item.item_index]: { ...(prev[item.item_index] || {}), invoice_no: e.target.value }
+                                          }))}
+                                          className="w-full bg-white border border-slate-300 rounded-lg px-2.5 py-1.5 text-xs outline-none focus:border-emerald-500"
                                         />
                                       </div>
                                       <div>
-                                        <label className="block text-[9px] md:text-[10px] font-bold text-[#2c2a57] uppercase mb-1">GST Percentage (%)</label>
-                                        <input 
-                                          type="number" 
-                                          value={quote.gst_percentage} 
-                                          onChange={(e) => handleAmountChange(item.item_index, qIdx, quote.unit_price, e.target.value, item.quantity)} 
-                                          className="w-full bg-white border border-slate-300 rounded-lg px-3 py-2 text-[11px] md:text-xs outline-none focus:border-indigo-500 focus:ring-1 transition-all" 
+                                        <label className="block text-[9px] font-bold text-slate-500 uppercase mb-1">Invoice Date</label>
+                                        <input
+                                          type="date"
+                                          value={arcSel.invoice_date || ''}
+                                          onChange={(e) => setItemArcSelections(prev => ({
+                                            ...prev,
+                                            [item.item_index]: { ...(prev[item.item_index] || {}), invoice_date: e.target.value }
+                                          }))}
+                                          className="w-full bg-white border border-slate-300 rounded-lg px-2.5 py-1.5 text-xs outline-none focus:border-emerald-500"
+                                        />
+                                      </div>
+                                      <div>
+                                        <label className="block text-[9px] font-bold text-slate-500 uppercase mb-1">Upload Vendor Invoice (PDF/Img)</label>
+                                        <input
+                                          type="file"
+                                          accept=".pdf,.png,.jpg,.jpeg"
+                                          onChange={(e) => setItemArcSelections(prev => ({
+                                            ...prev,
+                                            [item.item_index]: { ...(prev[item.item_index] || {}), file: e.target.files[0] }
+                                          }))}
+                                          className="w-full text-[10px] file:mr-2 file:py-1 file:px-2.5 file:rounded file:border-0 file:bg-emerald-50 file:text-emerald-700 file:font-bold border border-slate-300 rounded-lg p-1 bg-white"
                                         />
                                       </div>
                                     </div>
 
-                                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 pt-2 border-t border-dashed border-slate-200">
-                                      <div>
-                                        <label className="block text-[9px] md:text-[10px] font-bold text-indigo-700 uppercase mb-1">{ui.addressLabel}</label>
-                                        <input type="text" value={quote.delivery_address} onChange={(e) => handleQuoteChange(item.item_index, qIdx, 'delivery_address', e.target.value)} placeholder={ui.addressPlaceholder} className="w-full bg-white border border-slate-300 rounded-lg px-3 py-2 text-[11px] md:text-xs outline-none focus:border-indigo-500 focus:ring-1 transition-all" />
-                                      </div>
-                                      <div>
-                                        <label className="block text-[9px] md:text-[10px] font-bold text-indigo-700 uppercase mb-1">{ui.contactLabel}</label>
-                                        <input type="text" value={quote.site_contact_person} onChange={(e) => handleQuoteChange(item.item_index, qIdx, 'site_contact_person', e.target.value)} placeholder="Personnel reference name..." className="w-full bg-white border border-slate-300 rounded-lg px-3 py-2 text-[11px] md:text-xs outline-none focus:border-indigo-500 focus:ring-1 transition-all" />
-                                      </div>
-                                      <div>
-                                        <label className="block text-[9px] md:text-[10px] font-bold text-indigo-700 uppercase mb-1">Contact Phone Number</label>
-                                        <input type="text" value={quote.site_contact_phone} onChange={(e) => handleQuoteChange(item.item_index, qIdx, 'site_contact_phone', e.target.value)} placeholder="+91-886..." className="w-full bg-white border border-slate-300 rounded-lg px-3 py-2 text-[11px] md:text-xs outline-none focus:border-indigo-500 focus:ring-1 transition-all" />
-                                      </div>
+                                    <div className="flex justify-end">
+                                      <Button
+                                        variant="success"
+                                        disabled={arcSubmittingItem === item.item_index || (parseInt(item.quantity) || 1) > selectedArcObj.remaining_quantity}
+                                        onClick={() => handleExecuteArcDrawdown(item)}
+                                        className="bg-[#0b9c54] hover:bg-emerald-600 text-xs py-2 px-5 shadow-sm"
+                                      >
+                                        <PackageCheck size={14} className="mr-1.5 inline" />
+                                        {arcSubmittingItem === item.item_index
+                                          ? 'Deducting from ARC...'
+                                          : `Execute ARC Drawdown (-${item.quantity} Units)`}
+                                      </Button>
                                     </div>
-
-                                    <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
-                                      {/* 🎯 NEW: EXPLICIT SECURITY DEPOSIT AND TRIGGER DATE FIELDS */}
-                                      {ui.showDeposit ? (
-                                        <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
-                                          <div>
-                                            <label className="block text-[9px] md:text-[10px] font-bold text-slate-500 uppercase mb-1 truncate" title="Duration in Months">Duration (Mos)</label>
-                                            <input type="number" value={quote.contract_tenure_months} onChange={(e) => handleQuoteChange(item.item_index, qIdx, 'contract_tenure_months', e.target.value)} placeholder="12" className="w-full bg-white border border-slate-300 rounded-lg px-3 py-2 text-[11px] md:text-xs outline-none focus:border-indigo-500 focus:ring-1 transition-all" />
-                                          </div>
-                                          <div>
-                                            <label className="block text-[9px] md:text-[10px] font-bold text-slate-500 uppercase mb-1 truncate">{ui.timeLabel}</label>
-                                            <input type="text" value={quote.time_of_delivery} onChange={(e) => handleQuoteChange(item.item_index, qIdx, 'time_of_delivery', e.target.value)} placeholder={ui.timePlaceholder} className="w-full bg-white border border-slate-300 rounded-lg px-3 py-2 text-[11px] md:text-xs outline-none focus:border-indigo-500 focus:ring-1 transition-all" />
-                                          </div>
-                                          <div>
-                                            <label className="block text-[9px] md:text-[10px] font-bold text-purple-700 uppercase mb-1 truncate" title="Security Deposit (Refundable)">Security Deposit</label>
-                                            <input type="number" value={quote.security_deposit_amount} onChange={(e) => handleQuoteChange(item.item_index, qIdx, 'security_deposit_amount', e.target.value)} placeholder="0.00" className="w-full bg-purple-50 border border-purple-300 rounded-lg px-3 py-2 text-[11px] md:text-xs font-bold text-purple-900 outline-none focus:border-purple-500 focus:ring-1 focus:ring-purple-500 transition-all" />
-                                          </div>
-                                          <div>
-                                            <label className="block text-[9px] md:text-[10px] font-bold text-indigo-700 uppercase mb-1 truncate" title="Monthly Billing Day">Billing Day</label>
-                                            <select 
-                                              value={quote.billing_trigger_date} 
-                                              onChange={(e) => handleQuoteChange(item.item_index, qIdx, 'billing_trigger_date', e.target.value)} 
-                                              className="w-full bg-white border border-slate-300 rounded-lg px-3 py-2 text-[11px] md:text-xs outline-none focus:border-indigo-500 focus:ring-1 transition-all"
-                                            >
-                                              {[...Array(28)].map((_, i) => (
-                                                <option key={i + 1} value={i + 1}>
-                                                  {i + 1}{i + 1 === 1 ? 'st' : i + 1 === 2 ? 'nd' : i + 1 === 3 ? 'rd' : 'th'}
-                                                </option>
-                                              ))}
-                                            </select>
-                                          </div>
-                                        </div>
-                                      ) : (
-                                        <div>
-                                          <label className="block text-[9px] md:text-[10px] font-bold text-slate-500 uppercase mb-1">{ui.timeLabel}</label>
-                                          <input type="text" value={quote.time_of_delivery} onChange={(e) => handleQuoteChange(item.item_index, qIdx, 'time_of_delivery', e.target.value)} placeholder={ui.timePlaceholder} className="w-full bg-white border border-slate-300 rounded-lg px-3 py-2 text-[11px] md:text-xs outline-none focus:border-indigo-500 focus:ring-1 transition-all" />
-                                        </div>
-                                      )}
+                                  </div>
+                                )}
+                              </div>
+                            )}
+                            
+                            {/* STANDARD QUOTATION OPTIONS (HIDDEN WHEN ARC IS CHOSEN FOR THIS ROW) */}
+                            {!selectedArcObj && (
+                              <div className="p-3 sm:p-4 bg-white">
+                                <div className="grid grid-cols-1 gap-4">
+                                  {(quotes[item.item_index] || []).map((quote, qIdx) => (
+                                    <div key={qIdx} className="bg-slate-50/50 border border-slate-200 rounded-xl p-3 sm:p-5 relative group hover:border-slate-400 transition-all">
+                                      <button onClick={() => removeQuoteBox(item.item_index, qIdx)} className="absolute top-2 right-2 md:top-3 md:right-3 text-slate-400 hover:text-rose-600 transition-colors p-1"><Trash2 size={14} /></button>
+                                      <h4 className="text-[9px] md:text-[10px] font-black text-slate-400 uppercase tracking-widest mb-3">Option {qIdx + 1}</h4>
                                       
-                                      <div>
-                                        <label className="block text-[9px] md:text-[10px] font-bold text-[#0b9c54] uppercase mb-1">Calculated Net Value (Incl. GST)</label>
-                                        <div className="w-full bg-[#0b9c54]/10 text-emerald-900 rounded-lg px-3 py-1.5 border border-[#0b9c54]/30 flex justify-between items-center shadow-inner h-[34px] sm:h-[38px]">
-                                          <span className="text-sm font-black tracking-tight">
-                                            ₹{(quote.net_amount_payable || 0).toLocaleString('en-IN', { minimumFractionDigits: 2 })}
-                                          </span>
-                                          <span className="text-[9px] sm:text-[10px] font-bold text-emerald-700/70 font-mono hidden sm:block">
-                                            (Total Base: ₹{(quote.base_total_value || 0).toLocaleString('en-IN')})
-                                          </span>
+                                      <div className="space-y-4">
+                                        
+                                        <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                                          <div>
+                                            <label className="block text-[9px] md:text-[10px] font-bold text-[#2c2a57] uppercase mb-1">Vendor Company Name</label>
+                                            <input 
+                                              list={`vendor-list-${item.item_index}-${qIdx}`}
+                                              type="text" 
+                                              value={quote.vendor_name} 
+                                              onChange={(e) => {
+                                                const selectedName = e.target.value;
+                                                handleQuoteChange(item.item_index, qIdx, 'vendor_name', selectedName);
+                                                
+                                                const matchedVendor = vendors.find(v => v.name === selectedName);
+                                                if (matchedVendor) {
+                                                  handleQuoteChange(item.item_index, qIdx, 'vendor_address', matchedVendor.address || '');
+                                                  handleQuoteChange(item.item_index, qIdx, 'vendor_contact', matchedVendor.contact_number || '');
+                                                  handleQuoteChange(item.item_index, qIdx, 'vendor_email', matchedVendor.email || '');
+                                                }
+                                              }} 
+                                              placeholder="Type to search or enter new..." 
+                                              className="w-full bg-white border border-slate-300 rounded-lg px-3 py-2 text-[11px] md:text-xs outline-none focus:border-indigo-500 focus:ring-1 focus:ring-indigo-500 transition-all" 
+                                            />
+                                            <datalist id={`vendor-list-${item.item_index}-${qIdx}`}>
+                                              {vendors.map(v => <option key={v.id} value={v.name} />)}
+                                            </datalist>
+                                          </div>
+                                          <div>
+                                            <label className="block text-[9px] md:text-[10px] font-bold text-[#2c2a57] uppercase mb-1">Vendor Office Address</label>
+                                            <input type="text" value={quote.vendor_address} onChange={(e) => handleQuoteChange(item.item_index, qIdx, 'vendor_address', e.target.value)} placeholder="Full operating address..." className="w-full bg-white border border-slate-300 rounded-lg px-3 py-2 text-[11px] md:text-xs outline-none focus:border-indigo-500 focus:ring-1 transition-all" />
+                                          </div>
                                         </div>
-                                      </div>
-                                    </div>
+                                        
+                                        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+                                          <div>
+                                            <label className="block text-[9px] md:text-[10px] font-bold text-[#2c2a57] uppercase mb-1">Vendor Phone/Cell</label>
+                                            <input type="text" value={quote.vendor_contact} onChange={(e) => handleQuoteChange(item.item_index, qIdx, 'vendor_contact', e.target.value)} placeholder="+91-987..." className="w-full bg-white border border-slate-300 rounded-lg px-3 py-2 text-[11px] md:text-xs outline-none focus:border-indigo-500 focus:ring-1 transition-all" />
+                                          </div>
+                                          <div>
+                                            <label className="block text-[9px] md:text-[10px] font-bold text-[#2c2a57] uppercase mb-1">Vendor Email ID</label>
+                                            <input type="email" value={quote.vendor_email} onChange={(e) => handleQuoteChange(item.item_index, qIdx, 'vendor_email', e.target.value)} placeholder="sales@vendor.com" className="w-full bg-white border border-slate-300 rounded-lg px-3 py-2 text-[11px] md:text-xs outline-none focus:border-indigo-500 focus:ring-1 transition-all" />
+                                          </div>
+                                          <div>
+                                            <label className="block text-[9px] md:text-[10px] font-bold text-[#0b9c54] uppercase mb-1">{ui.amountLabel} *</label>
+                                            <input 
+                                              type="number" 
+                                              value={quote.unit_price} 
+                                              onChange={(e) => handleAmountChange(item.item_index, qIdx, e.target.value, quote.gst_percentage, item.quantity)} 
+                                              placeholder="0.00" 
+                                              className="w-full bg-emerald-50 border border-emerald-300 rounded-lg px-3 py-2 text-[11px] md:text-xs font-bold text-emerald-900 outline-none focus:border-emerald-500 focus:ring-1 focus:ring-emerald-500 transition-all" 
+                                            />
+                                          </div>
+                                          <div>
+                                            <label className="block text-[9px] md:text-[10px] font-bold text-[#2c2a57] uppercase mb-1">GST Percentage (%)</label>
+                                            <input 
+                                              type="number" 
+                                              value={quote.gst_percentage} 
+                                              onChange={(e) => handleAmountChange(item.item_index, qIdx, quote.unit_price, e.target.value, item.quantity)} 
+                                              className="w-full bg-white border border-slate-300 rounded-lg px-3 py-2 text-[11px] md:text-xs outline-none focus:border-indigo-500 focus:ring-1 transition-all" 
+                                            />
+                                          </div>
+                                        </div>
 
-                                    <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-                                      <div>
-                                        <label className="block text-[9px] md:text-[10px] font-bold text-slate-500 uppercase mb-1">Contract / Service Custom Clauses</label>
-                                        <input type="text" value={quote.special_terms} onChange={(e) => handleQuoteChange(item.item_index, qIdx, 'special_terms', e.target.value)} placeholder={ui.remarksPlaceholder} className="w-full bg-white border border-slate-300 rounded-lg px-3 py-2 text-[11px] md:text-xs outline-none focus:border-indigo-500 focus:ring-1 transition-all" />
-                                      </div>
-                                      <div>
-                                        <label className="block text-[9px] md:text-[10px] font-bold text-amber-600 uppercase mb-1">Quality / Technical Remarks</label>
-                                        <input type="text" value={quote.quality_remarks || ''} onChange={(e) => handleQuoteChange(item.item_index, qIdx, 'quality_remarks', e.target.value)} placeholder="e.g. OEM 1-yr warranty active..." className="w-full bg-white border border-slate-300 rounded-lg px-3 py-2 text-[11px] md:text-xs outline-none focus:border-amber-500 focus:ring-1 transition-all" />
-                                      </div>
-                                    </div>
+                                        {/* 🎯 NEW: STRUCTURED MILESTONE PAYMENT TERMS (INDEPENDENT OF GRN) */}
+                                        <div className="bg-amber-50/60 border border-amber-200 rounded-xl p-3 grid grid-cols-1 sm:grid-cols-3 gap-3">
+                                          <div>
+                                            <label className="block text-[9px] md:text-[10px] font-bold text-amber-800 uppercase mb-1">Advance Payment (%)</label>
+                                            <input
+                                              type="number"
+                                              min="0"
+                                              max="100"
+                                              placeholder="e.g. 50 (for 50% Adv)"
+                                              value={quote.advance_percentage ?? ''}
+                                              onChange={(e) => handleMilestoneTermsChange(item.item_index, qIdx, e.target.value, quote.balance_due_days)}
+                                              className="w-full bg-white border border-amber-300 rounded-lg px-3 py-1.5 text-xs font-bold text-slate-800 outline-none focus:border-amber-500"
+                                            />
+                                          </div>
+                                          <div>
+                                            <label className="block text-[9px] md:text-[10px] font-bold text-amber-800 uppercase mb-1">Balance Window (Days)</label>
+                                            <input
+                                              type="number"
+                                              min="0"
+                                              placeholder="e.g. 30 (5-day alert at Day 25)"
+                                              value={quote.balance_due_days ?? ''}
+                                              onChange={(e) => handleMilestoneTermsChange(item.item_index, qIdx, quote.advance_percentage, e.target.value)}
+                                              className="w-full bg-white border border-amber-300 rounded-lg px-3 py-1.5 text-xs font-bold text-slate-800 outline-none focus:border-amber-500"
+                                            />
+                                          </div>
+                                          <div>
+                                            <label className="block text-[9px] md:text-[10px] font-bold text-amber-800 uppercase mb-1">Payment Clause Summary</label>
+                                            <input
+                                              type="text"
+                                              value={quote.payment_terms || ''}
+                                              onChange={(e) => handleQuoteChange(item.item_index, qIdx, 'payment_terms', e.target.value)}
+                                              placeholder="e.g. 50% Advance & 50% within 30 Days"
+                                              className="w-full bg-white border border-amber-300 rounded-lg px-3 py-1.5 text-xs font-semibold text-slate-800 outline-none focus:border-amber-500"
+                                            />
+                                          </div>
+                                        </div>
 
-                                    {/* ATTACHMENT CONTROLLER LAYER */}
-                                    <div className="grid grid-cols-1 gap-3 pt-3 border-t border-dashed border-slate-200 mt-2">
-                                      <div>
-                                        <label className="block text-[9px] md:text-[10px] font-bold text-indigo-600 uppercase mb-1">
-                                          Attach Supplier Quotation Document (Optional)
-                                        </label>
-                                        <div className="flex flex-col sm:flex-row sm:items-center gap-2 bg-white p-2 border border-slate-300 rounded-lg">
-                                          <input 
-                                            type="file" 
-                                            accept=".pdf,.doc,.docx"
-                                            className="text-[10px] sm:text-xs font-medium text-slate-600 outline-none file:mr-2 file:py-1.5 file:px-3 file:rounded-md file:border-0 file:text-[9px] file:sm:text-[10px] file:font-bold file:uppercase file:bg-indigo-50 file:text-indigo-700 hover:file:bg-indigo-100 cursor-pointer w-full"
-                                            onChange={async (e) => {
-                                              const selectedFile = e.target.files[0];
-                                              if (!selectedFile) return;
-                                              const formData = new FormData();
-                                              formData.append("file", selectedFile);
-                                              
-                                              try {
-                                                setAlert({ type: 'success', message: `Uploading document...` });
-                                                const res = await axios.post(
-                                                  `${API_BASE_URL}/upload/quotation?ticket_number=${selectedTicket.ticket_number}&item_index=${item.item_index}&option_index=${qIdx + 1}`, 
-                                                  formData, 
-                                                  { headers: { 'Content-Type': 'multipart/form-data' } }
-                                                );
-                                                handleQuoteChange(item.item_index, qIdx, 'file_url', res.data.file_url);
-                                                setAlert({ type: 'success', message: `Attached successfully: ${selectedFile.name}` });
-                                              } catch (err) {
-                                                setAlert({ type: 'error', message: "Document upload execution failure." });
-                                              }
-                                            }}
-                                          />
-                                          {quote.file_url && (
-                                            <button
-                                              type="button"
-                                              onClick={() => handlePreviewFile(quote.file_url, `Quotation Document`)}
-                                              className="text-[9px] sm:text-[10px] font-black bg-emerald-50 text-emerald-700 border border-emerald-200 px-2 py-1 rounded-md shrink-0 text-center w-full sm:w-auto hover:bg-emerald-100 flex items-center gap-1 justify-center"
-                                            >
-                                              ✓ VIEW ATTACHED
-                                            </button>
+                                        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 pt-2 border-t border-dashed border-slate-200">
+                                          <div>
+                                            <label className="block text-[9px] md:text-[10px] font-bold text-indigo-700 uppercase mb-1">{ui.addressLabel}</label>
+                                            <input type="text" value={quote.delivery_address} onChange={(e) => handleQuoteChange(item.item_index, qIdx, 'delivery_address', e.target.value)} placeholder={ui.addressPlaceholder} className="w-full bg-white border border-slate-300 rounded-lg px-3 py-2 text-[11px] md:text-xs outline-none focus:border-indigo-500 focus:ring-1 transition-all" />
+                                          </div>
+                                          <div>
+                                            <label className="block text-[9px] md:text-[10px] font-bold text-indigo-700 uppercase mb-1">{ui.contactLabel}</label>
+                                            <input type="text" value={quote.site_contact_person} onChange={(e) => handleQuoteChange(item.item_index, qIdx, 'site_contact_person', e.target.value)} placeholder="Personnel reference name..." className="w-full bg-white border border-slate-300 rounded-lg px-3 py-2 text-[11px] md:text-xs outline-none focus:border-indigo-500 focus:ring-1 transition-all" />
+                                          </div>
+                                          <div>
+                                            <label className="block text-[9px] md:text-[10px] font-bold text-indigo-700 uppercase mb-1">Contact Phone Number</label>
+                                            <input type="text" value={quote.site_contact_phone} onChange={(e) => handleQuoteChange(item.item_index, qIdx, 'site_contact_phone', e.target.value)} placeholder="+91-886..." className="w-full bg-white border border-slate-300 rounded-lg px-3 py-2 text-[11px] md:text-xs outline-none focus:border-indigo-500 focus:ring-1 transition-all" />
+                                          </div>
+                                        </div>
+
+                                        <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
+                                          {/* 🎯 EXPLICIT SECURITY DEPOSIT AND TRIGGER DATE FIELDS */}
+                                          {ui.showDeposit ? (
+                                            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                                              <div>
+                                                <label className="block text-[9px] md:text-[10px] font-bold text-slate-500 uppercase mb-1 truncate" title="Duration in Months">Duration (Mos)</label>
+                                                <input type="number" value={quote.contract_tenure_months} onChange={(e) => handleQuoteChange(item.item_index, qIdx, 'contract_tenure_months', e.target.value)} placeholder="12" className="w-full bg-white border border-slate-300 rounded-lg px-3 py-2 text-[11px] md:text-xs outline-none focus:border-indigo-500 focus:ring-1 transition-all" />
+                                              </div>
+                                              <div>
+                                                <label className="block text-[9px] md:text-[10px] font-bold text-slate-500 uppercase mb-1 truncate">{ui.timeLabel}</label>
+                                                <input type="text" value={quote.time_of_delivery} onChange={(e) => handleQuoteChange(item.item_index, qIdx, 'time_of_delivery', e.target.value)} placeholder={ui.timePlaceholder} className="w-full bg-white border border-slate-300 rounded-lg px-3 py-2 text-[11px] md:text-xs outline-none focus:border-indigo-500 focus:ring-1 transition-all" />
+                                              </div>
+                                              <div>
+                                                <label className="block text-[9px] md:text-[10px] font-bold text-purple-700 uppercase mb-1 truncate" title="Security Deposit (Refundable)">Security Deposit</label>
+                                                <input type="number" value={quote.security_deposit_amount} onChange={(e) => handleQuoteChange(item.item_index, qIdx, 'security_deposit_amount', e.target.value)} placeholder="0.00" className="w-full bg-purple-50 border border-purple-300 rounded-lg px-3 py-2 text-[11px] md:text-xs font-bold text-purple-900 outline-none focus:border-purple-500 focus:ring-1 focus:ring-purple-500 transition-all" />
+                                              </div>
+                                              <div>
+                                                <label className="block text-[9px] md:text-[10px] font-bold text-indigo-700 uppercase mb-1 truncate" title="Monthly Billing Day">Billing Day</label>
+                                                <select 
+                                                  value={quote.billing_trigger_date} 
+                                                  onChange={(e) => handleQuoteChange(item.item_index, qIdx, 'billing_trigger_date', e.target.value)} 
+                                                  className="w-full bg-white border border-slate-300 rounded-lg px-3 py-2 text-[11px] md:text-xs outline-none focus:border-indigo-500 focus:ring-1 transition-all"
+                                                >
+                                                  {[...Array(28)].map((_, i) => (
+                                                    <option key={i + 1} value={i + 1}>
+                                                      {i + 1}{i + 1 === 1 ? 'st' : i + 1 === 2 ? 'nd' : i + 1 === 3 ? 'rd' : 'th'}
+                                                    </option>
+                                                  ))}
+                                                </select>
+                                              </div>
+                                            </div>
+                                          ) : (
+                                            <div>
+                                              <label className="block text-[9px] md:text-[10px] font-bold text-slate-500 uppercase mb-1">{ui.timeLabel}</label>
+                                              <input type="text" value={quote.time_of_delivery} onChange={(e) => handleQuoteChange(item.item_index, qIdx, 'time_of_delivery', e.target.value)} placeholder={ui.timePlaceholder} className="w-full bg-white border border-slate-300 rounded-lg px-3 py-2 text-[11px] md:text-xs outline-none focus:border-indigo-500 focus:ring-1 transition-all" />
+                                            </div>
                                           )}
+                                          
+                                          <div>
+                                            <label className="block text-[9px] md:text-[10px] font-bold text-[#0b9c54] uppercase mb-1">Calculated Net Value (Incl. GST)</label>
+                                            <div className="w-full bg-[#0b9c54]/10 text-emerald-900 rounded-lg px-3 py-1.5 border border-[#0b9c54]/30 flex justify-between items-center shadow-inner h-[34px] sm:h-[38px]">
+                                              <span className="text-sm font-black tracking-tight">
+                                                ₹{(quote.net_amount_payable || 0).toLocaleString('en-IN', { minimumFractionDigits: 2 })}
+                                              </span>
+                                              <span className="text-[9px] sm:text-[10px] font-bold text-emerald-700/70 font-mono hidden sm:block">
+                                                (Total Base: ₹{(quote.base_total_value || 0).toLocaleString('en-IN')})
+                                              </span>
+                                            </div>
+                                          </div>
                                         </div>
+
+                                        <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                                          <div>
+                                            <label className="block text-[9px] md:text-[10px] font-bold text-slate-500 uppercase mb-1">Contract / Service Custom Clauses</label>
+                                            <input type="text" value={quote.special_terms} onChange={(e) => handleQuoteChange(item.item_index, qIdx, 'special_terms', e.target.value)} placeholder={ui.remarksPlaceholder} className="w-full bg-white border border-slate-300 rounded-lg px-3 py-2 text-[11px] md:text-xs outline-none focus:border-indigo-500 focus:ring-1 transition-all" />
+                                          </div>
+                                          <div>
+                                            <label className="block text-[9px] md:text-[10px] font-bold text-amber-600 uppercase mb-1">Quality / Technical Remarks</label>
+                                            <input type="text" value={quote.quality_remarks || ''} onChange={(e) => handleQuoteChange(item.item_index, qIdx, 'quality_remarks', e.target.value)} placeholder="e.g. OEM 1-yr warranty active..." className="w-full bg-white border border-slate-300 rounded-lg px-3 py-2 text-[11px] md:text-xs outline-none focus:border-amber-500 focus:ring-1 transition-all" />
+                                          </div>
+                                        </div>
+
+                                        {/* ATTACHMENT CONTROLLER LAYER */}
+                                        <div className="grid grid-cols-1 gap-3 pt-3 border-t border-dashed border-slate-200 mt-2">
+                                          <div>
+                                            <label className="block text-[9px] md:text-[10px] font-bold text-indigo-600 uppercase mb-1">
+                                              Attach Supplier Quotation Document (Optional)
+                                            </label>
+                                            <div className="flex flex-col sm:flex-row sm:items-center gap-2 bg-white p-2 border border-slate-300 rounded-lg">
+                                              <input 
+                                                type="file" 
+                                                accept=".pdf,.doc,.docx"
+                                                className="text-[10px] sm:text-xs font-medium text-slate-600 outline-none file:mr-2 file:py-1.5 file:px-3 file:rounded-md file:border-0 file:text-[9px] file:sm:text-[10px] file:font-bold file:uppercase file:bg-indigo-50 file:text-indigo-700 hover:file:bg-indigo-100 cursor-pointer w-full"
+                                                onChange={async (e) => {
+                                                  const selectedFile = e.target.files[0];
+                                                  if (!selectedFile) return;
+                                                  const formData = new FormData();
+                                                  formData.append("file", selectedFile);
+                                                  
+                                                  try {
+                                                    setAlert({ type: 'success', message: `Uploading document...` });
+                                                    const res = await axios.post(
+                                                      `${API_BASE_URL}/upload/quotation?ticket_number=${selectedTicket.ticket_number}&item_index=${item.item_index}&option_index=${qIdx + 1}`, 
+                                                      formData, 
+                                                      { headers: { 'Content-Type': 'multipart/form-data' } }
+                                                    );
+                                                    handleQuoteChange(item.item_index, qIdx, 'file_url', res.data.file_url);
+                                                    setAlert({ type: 'success', message: `Attached successfully: ${selectedFile.name}` });
+                                                  } catch (err) {
+                                                    setAlert({ type: 'error', message: "Document upload execution failure." });
+                                                  }
+                                                }}
+                                              />
+                                              {quote.file_url && (
+                                                <button
+                                                  type="button"
+                                                  onClick={() => handlePreviewFile(quote.file_url, `Quotation Document`)}
+                                                  className="text-[9px] sm:text-[10px] font-black bg-emerald-50 text-emerald-700 border border-emerald-200 px-2 py-1 rounded-md shrink-0 text-center w-full sm:w-auto hover:bg-emerald-100 flex items-center gap-1 justify-center"
+                                                >
+                                                  ✓ VIEW ATTACHED
+                                                </button>
+                                              )}
+                                            </div>
+                                          </div>
+                                        </div>
+                                        
                                       </div>
                                     </div>
-                                    
+                                  ))}
+                                  
+                                  <div onClick={() => addQuoteBox(item.item_index)} className="border-2 border-dashed border-slate-300 rounded-xl bg-slate-50/50 flex flex-col items-center justify-center text-slate-500 hover:text-[#0b9c54] hover:border-[#0b9c54]/50 cursor-pointer py-4 shadow-3xs">
+                                    <Plus size={18} className="mb-1" />
+                                    <span className="text-[10px] sm:text-xs font-bold uppercase">Add Alternative Quote Option</span>
                                   </div>
                                 </div>
-                              ))}
-                              
-                              <div onClick={() => addQuoteBox(item.item_index)} className="border-2 border-dashed border-slate-300 rounded-xl bg-slate-50/50 flex flex-col items-center justify-center text-slate-500 hover:text-[#0b9c54] hover:border-[#0b9c54]/50 cursor-pointer py-4 shadow-3xs">
-                                <Plus size={18} className="mb-1" />
-                                <span className="text-[10px] sm:text-xs font-bold uppercase">Add Alternative Quote Option</span>
                               </div>
-                            </div>
-                          </div>
-                        </Card>
-                      ))}
+                            )}
+                          </Card>
+                        );
+                      })}
                     </div>
                   </>
                 )}
@@ -977,10 +1591,412 @@ export default function PurchaseExecutiveDashboard({ currentUser }) {
             ) : (
               <div className="h-64 border border-dashed border-slate-300 rounded-xl bg-white flex flex-col items-center justify-center text-slate-400 text-sm p-6 text-center">
                 <span className="text-3xl mb-2">🛒</span>
-                <p>Select a worksheet folder from the pipeline stack to append sourcing bids or review flag.</p>
+                <p>Select a worksheet folder from the pipeline stack to fulfill via ARC, append sourcing bids, or review flags.</p>
               </div>
             )}
           </div>
+        </div>
+      )}
+
+      {/* ============================================================== */}
+      {/* 🎯 VIEW C: ANNUAL RATE CONTRACT (ARC) VAULT                    */}
+      {/* ============================================================== */}
+      {activeTab === 'arc_vault' && (
+        <div className="grid grid-cols-1 xl:grid-cols-12 gap-6 max-w-[1500px] animate-in fade-in duration-300">
+          {/* LEFT COLUMN: REGISTER NEW ARC */}
+          <div className="xl:col-span-5">
+            <Card className="overflow-hidden border-slate-200 shadow-sm">
+              <div className="bg-[#2c2a57] p-4 text-white flex items-center gap-2.5">
+                <Layers size={18} className="text-emerald-400" />
+                <div>
+                  <h2 className="font-extrabold text-sm uppercase tracking-wider">Register New Annual Rate Contract (ARC)</h2>
+                  <p className="text-[11px] text-slate-300">Lock fixed rates & quantity pools so site drawdowns skip PO sourcing</p>
+                </div>
+              </div>
+
+              <form onSubmit={handleCreateArcContract} className="p-5 space-y-4 bg-white">
+                <div>
+                  <label className="block text-[10px] font-bold text-slate-500 uppercase mb-1">Vendor Company Name *</label>
+                  <input
+                    list="arc-vendor-master-list"
+                    required
+                    value={arcForm.vendor_name}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      const matched = vendors.find(v => v.name === val);
+                      setArcForm(prev => ({
+                        ...prev,
+                        vendor_name: val,
+                        vendor_address: matched?.address || prev.vendor_address,
+                        vendor_contact: matched?.contact_number || prev.vendor_contact,
+                        vendor_email: matched?.email || prev.vendor_email
+                      }));
+                    }}
+                    placeholder="Select or type vendor name..."
+                    className="w-full bg-slate-50 border border-slate-200 rounded-xl px-3.5 py-2 text-xs font-semibold text-slate-800 outline-none focus:bg-white focus:border-[#2c2a57]"
+                  />
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <Input
+                    label="Contracted Product / Item *"
+                    required
+                    value={arcForm.product_description}
+                    onChange={(e) => setArcForm(prev => ({ ...prev, product_description: e.target.value }))}
+                    placeholder="e.g. Safety Helmet"
+                  />
+                  <Input
+                    label="Brand / Specification"
+                    value={arcForm.make_brand}
+                    onChange={(e) => setArcForm(prev => ({ ...prev, make_brand: e.target.value }))}
+                    placeholder="e.g. Karam PN501"
+                  />
+                </div>
+
+                <div className="grid grid-cols-3 gap-3">
+                  <Input
+                    label="Fixed Unit Rate (₹) *"
+                    type="number"
+                    step="0.01"
+                    required
+                    value={arcForm.unit_price}
+                    onChange={(e) => setArcForm(prev => ({ ...prev, unit_price: e.target.value }))}
+                    placeholder="e.g. 250"
+                  />
+                  <Input
+                    label="GST (%)"
+                    type="number"
+                    value={arcForm.gst_percentage}
+                    onChange={(e) => setArcForm(prev => ({ ...prev, gst_percentage: e.target.value }))}
+                    placeholder="18"
+                  />
+                  <Input
+                    label="Contracted Qty *"
+                    type="number"
+                    min="1"
+                    required
+                    value={arcForm.total_quantity}
+                    onChange={(e) => setArcForm(prev => ({ ...prev, total_quantity: e.target.value }))}
+                    placeholder="e.g. 500"
+                  />
+                </div>
+
+                <div className="grid grid-cols-2 gap-3">
+                  <Input
+                    label="Valid From *"
+                    type="date"
+                    required
+                    value={arcForm.valid_from}
+                    onChange={(e) => setArcForm(prev => ({ ...prev, valid_from: e.target.value }))}
+                  />
+                  <Input
+                    label="Valid Until *"
+                    type="date"
+                    required
+                    value={arcForm.valid_until}
+                    onChange={(e) => setArcForm(prev => ({ ...prev, valid_until: e.target.value }))}
+                  />
+                </div>
+
+                <div className="grid grid-cols-2 gap-3 bg-amber-50/50 p-3 rounded-xl border border-amber-200">
+                  <Input
+                    label="Advance %"
+                    type="number"
+                    min="0"
+                    max="100"
+                    value={arcForm.advance_percentage}
+                    onChange={(e) => {
+                      const adv = e.target.value;
+                      setArcForm(prev => ({
+                        ...prev,
+                        advance_percentage: adv,
+                        payment_terms: buildStructuredPaymentTermsText(adv, prev.balance_due_days)
+                      }));
+                    }}
+                  />
+                  <Input
+                    label="Balance Window (Days)"
+                    type="number"
+                    min="0"
+                    value={arcForm.balance_due_days}
+                    onChange={(e) => {
+                      const days = e.target.value;
+                      setArcForm(prev => ({
+                        ...prev,
+                        balance_due_days: days,
+                        payment_terms: buildStructuredPaymentTermsText(prev.advance_percentage, days)
+                      }));
+                    }}
+                  />
+                  <div className="col-span-2">
+                    <Input
+                      label="Payment Clause Summary"
+                      value={arcForm.payment_terms}
+                      onChange={(e) => setArcForm(prev => ({ ...prev, payment_terms: e.target.value }))}
+                    />
+                  </div>
+                </div>
+
+                <div>
+                  <label className="block text-[10px] font-bold text-slate-500 uppercase mb-1">Attach Signed ARC Agreement (PDF / Image)</label>
+                  <input
+                    id="arcFileInput"
+                    type="file"
+                    accept=".pdf,.png,.jpg,.jpeg"
+                    onChange={(e) => setArcContractFile(e.target.files[0])}
+                    className="w-full text-xs file:mr-3 file:py-1.5 file:px-3 file:rounded-lg file:border-0 file:bg-indigo-50 file:text-indigo-700 file:font-bold border border-slate-200 rounded-xl p-1.5"
+                  />
+                </div>
+
+                <Button type="submit" variant="success" disabled={loading} className="w-full py-2.5 text-xs bg-[#0b9c54] hover:bg-emerald-600 shadow-sm">
+                  <Plus size={14} className="mr-1.5 inline" /> {loading ? 'Saving Contract...' : 'Save ARC to Master Vault'}
+                </Button>
+              </form>
+            </Card>
+          </div>
+
+          {/* RIGHT COLUMN: ACTIVE ARC CONTRACTS & LIVE BALANCE POOL */}
+          <div className="xl:col-span-7 space-y-4">
+            <h2 className="text-xs font-bold text-slate-400 uppercase tracking-widest px-1">Registered Fixed-Rate Contracts ({arcContracts.length})</h2>
+            {arcContracts.length === 0 ? (
+              <Card className="p-12 text-center text-slate-400 border-dashed border-2 bg-white text-sm">
+                No Annual Rate Contracts registered yet. Add your first contract (e.g., 500 Helmets for 1 year) on the left.
+              </Card>
+            ) : (
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                {arcContracts.map(arc => {
+                  const pctLeft = arc.total_quantity > 0 ? Math.round((arc.remaining_quantity / arc.total_quantity) * 100) : 0;
+                  const todayStr = new Date().toISOString().split('T')[0];
+                  const isExpired = arc.valid_until && arc.valid_until < todayStr;
+
+                  return (
+                    <Card key={arc.id} className="p-4 bg-white border-slate-200 shadow-xs flex flex-col justify-between space-y-4">
+                      <div>
+                        <div className="flex justify-between items-start gap-2 border-b border-slate-100 pb-2.5">
+                          <div>
+                            <span className="font-mono font-black text-[#2c2a57] text-xs">{arc.arc_number}</span>
+                            <h3 className="font-extrabold text-slate-900 text-sm mt-0.5">
+                              {arc.product_description} {arc.make_brand ? `(${arc.make_brand})` : ''}
+                            </h3>
+                            <p className="text-[11px] font-semibold text-slate-500">{arc.vendor_name}</p>
+                          </div>
+                          <span className={`text-[9px] font-black uppercase px-2 py-0.5 rounded-full ${
+                            isExpired ? 'bg-rose-100 text-rose-700' : arc.remaining_quantity === 0 ? 'bg-amber-100 text-amber-700' : 'bg-emerald-100 text-emerald-700'
+                          }`}>
+                            {isExpired ? 'Expired' : arc.remaining_quantity === 0 ? 'Exhausted' : 'Active ARC'}
+                          </span>
+                        </div>
+
+                        <div className="mt-3 space-y-2">
+                          <div className="flex justify-between text-xs">
+                            <span className="font-bold text-slate-500">Fixed Rate:</span>
+                            <span className="font-mono font-black text-[#0b9c54]">₹{Number(arc.unit_price).toLocaleString('en-IN')} + {arc.gst_percentage}% GST</span>
+                          </div>
+                          <div className="flex justify-between text-xs">
+                            <span className="font-bold text-slate-500">Remaining Pool:</span>
+                            <span className="font-mono font-black text-slate-900">{arc.remaining_quantity} / {arc.total_quantity} Units</span>
+                          </div>
+                          <div className="w-full bg-slate-100 h-2 rounded-full overflow-hidden">
+                            <div
+                              className={`h-full transition-all ${pctLeft <= 20 ? 'bg-rose-500' : 'bg-[#0b9c54]'}`}
+                              style={{ width: `${pctLeft}%` }}
+                            />
+                          </div>
+                          <p className="text-[10px] font-mono text-slate-400 flex items-center gap-1 pt-1">
+                            <Calendar size={11} /> Valid: {arc.valid_from} → {arc.valid_until}
+                          </p>
+                        </div>
+                      </div>
+
+                      <div className="pt-2 border-t border-slate-100 flex justify-between items-center gap-2">
+                        {arc.contract_file_url ? (
+                          <button
+                            type="button"
+                            onClick={() => handlePreviewFile(arc.contract_file_url, `ARC ${arc.arc_number}`)}
+                            className="text-[10px] font-bold text-indigo-600 bg-indigo-50 hover:bg-indigo-100 px-2.5 py-1.5 rounded-lg flex items-center gap-1"
+                          >
+                            <ExternalLink size={11} /> Contract PDF
+                          </button>
+                        ) : <span className="text-[10px] text-slate-400 italic">No PDF attached</span>}
+
+                        <button
+                          type="button"
+                          onClick={() => openArcDrawdownHistory(arc)}
+                          className="text-[10px] font-bold text-[#2c2a57] bg-slate-100 hover:bg-slate-200 px-2.5 py-1.5 rounded-lg flex items-center gap-1"
+                        >
+                          <History size={11} /> Drawdown Ledger
+                        </button>
+                      </div>
+                    </Card>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* ============================================================== */}
+      {/* 🎯 VIEW D: MILESTONE PAYMENT DUE ALERTS & PM APPROVAL ROUTING  */}
+      {/* ============================================================== */}
+      {activeTab === 'balance_alerts' && (
+        <div className="space-y-5 max-w-6xl animate-in fade-in duration-300">
+          <div className="bg-amber-50 border border-amber-200 p-4 rounded-xl flex flex-col sm:flex-row justify-between sm:items-center gap-3">
+            <div>
+              <h2 className="font-black text-amber-900 text-sm md:text-base flex items-center gap-2">
+                <BellRing size={18} className="text-amber-600" /> Split / Milestone Payment Balance Tracker (Runs Independent of GRN)
+              </h2>
+              <p className="text-xs text-amber-800 mt-0.5">
+                Orders with advance paid and a day-bound balance clause appear here. Package documents + prior payment history for mandatory Project Manager approval before Accounts releases the remaining balance.
+              </p>
+            </div>
+            <span className="text-xs font-black bg-white border border-amber-200 text-amber-900 px-3 py-1.5 rounded-lg shrink-0">
+              {balanceAlerts.length} Active Milestone POs
+            </span>
+          </div>
+
+          {balanceAlerts.length === 0 ? (
+            <Card className="p-12 text-center text-slate-400 border-dashed border-2 bg-white text-sm">
+              No pending milestone balance payments currently due or approaching deadline.
+            </Card>
+          ) : (
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
+              {balanceAlerts.map(item => {
+                const isUrgent = Number(item.days_left) <= 5;
+                const pForm = balancePacketForms[item.po_number] || {};
+
+                return (
+                  <Card key={item.po_number} className={`p-0 overflow-hidden bg-white shadow-sm border ${isUrgent ? 'border-rose-300' : 'border-slate-200'} flex flex-col justify-between`}>
+                    <div>
+                      <div className={`p-3.5 border-b flex justify-between items-center ${isUrgent ? 'bg-rose-50 border-rose-200' : 'bg-slate-50 border-slate-100'}`}>
+                        <div>
+                          <span className="font-mono font-black text-[#2c2a57] text-sm">{item.po_number}</span>
+                          <span className="text-[10px] font-mono text-slate-400 ml-2">{item.ticket_number}</span>
+                        </div>
+                        <span className={`text-[10px] font-black uppercase px-2.5 py-0.5 rounded-full ${
+                          item.pm_approval_requested
+                            ? 'bg-indigo-100 text-indigo-700'
+                            : Number(item.days_left) < 0
+                            ? 'bg-rose-600 text-white'
+                            : isUrgent
+                            ? 'bg-amber-500 text-white'
+                            : 'bg-slate-200 text-slate-700'
+                        }`}>
+                          {item.pm_approval_requested
+                            ? 'Sent to PM for Approval'
+                            : Number(item.days_left) < 0
+                            ? `Overdue (${Math.abs(item.days_left)}d)`
+                            : `${item.days_left} Days Left`}
+                        </span>
+                      </div>
+
+                      <div className="p-4 space-y-3 text-xs">
+                        <div>
+                          <p className="font-black text-[#2c2a57] text-sm">{item.project_code} — {item.project_name}</p>
+                          <p className="font-semibold text-slate-600 mt-0.5">Vendor: {item.vendor_name} • PM: {item.project_manager || 'Assigned PM'}</p>
+                        </div>
+
+                        <div className="grid grid-cols-3 gap-2 bg-slate-50 p-3 rounded-xl border border-slate-200">
+                          <div>
+                            <span className="text-[9px] font-bold text-slate-400 uppercase block">Total PO</span>
+                            <span className="font-mono font-bold text-slate-800">₹{Number(item.grand_total || 0).toLocaleString('en-IN')}</span>
+                          </div>
+                          <div>
+                            <span className="text-[9px] font-bold text-emerald-600 uppercase block">Advance Paid</span>
+                            <span className="font-mono font-bold text-emerald-700">₹{Number(item.disbursed_amount || 0).toLocaleString('en-IN')}</span>
+                          </div>
+                          <div>
+                            <span className="text-[9px] font-bold text-rose-600 uppercase block">Balance Due</span>
+                            <span className="font-mono font-black text-rose-600">₹{Number(item.remaining_balance || 0).toLocaleString('en-IN')}</span>
+                          </div>
+                        </div>
+
+                        <div className="bg-indigo-50/50 p-2.5 rounded-lg border border-indigo-100 space-y-1 text-[11px]">
+                          <p><strong>Clause:</strong> {item.payment_terms} (Due Date: <strong>{item.due_date}</strong>)</p>
+                          <p><strong>Prior Advance History:</strong> UTR {item.utr_no || 'Recorded'} on {item.payment_date || 'N/A'}</p>
+                          <p><strong>Current Site / GRN Status:</strong> {item.ticket_status} *(Payment due independent of GRN)*</p>
+                        </div>
+
+                        <div className="flex flex-wrap gap-2">
+                          {item.proforma_invoice_url && (
+                            <button
+                              type="button"
+                              onClick={() => handlePreviewFile(item.proforma_invoice_url, `PI — ${item.po_number}`)}
+                              className="text-[10px] font-bold text-amber-700 bg-amber-50 border border-amber-200 px-2.5 py-1 rounded flex items-center gap-1"
+                            >
+                              <ExternalLink size={11} /> View PI
+                            </button>
+                          )}
+                          {item.payment_advice_url && (
+                            <button
+                              type="button"
+                              onClick={() => handlePreviewFile(item.payment_advice_url, `Advance Receipt — ${item.po_number}`)}
+                              className="text-[10px] font-bold text-emerald-700 bg-emerald-50 border border-emerald-200 px-2.5 py-1 rounded flex items-center gap-1"
+                            >
+                              <ExternalLink size={11} /> Advance Receipt
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="p-4 bg-slate-50 border-t border-slate-100 space-y-2.5">
+                      {item.pm_approval_requested ? (
+                        <div className="text-center text-xs font-bold text-indigo-700 bg-indigo-50 border border-indigo-200 py-2 rounded-lg">
+                          ✓ Awaiting Project Manager Approval before routing to Accounts
+                        </div>
+                      ) : (
+                        <>
+                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                            <input
+                              type="text"
+                              placeholder="Final / Balance Invoice No."
+                              value={pForm.invoice_no ?? (item.tax_invoice_no || item.invoice_no || '')}
+                              onChange={(e) => setBalancePacketForms(prev => ({
+                                ...prev,
+                                [item.po_number]: { ...(prev[item.po_number] || {}), invoice_no: e.target.value }
+                              }))}
+                              className="w-full text-xs px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white outline-none"
+                            />
+                            <input
+                              type="file"
+                              accept=".pdf,.png,.jpg,.jpeg"
+                              onChange={(e) => setBalancePacketForms(prev => ({
+                                ...prev,
+                                [item.po_number]: { ...(prev[item.po_number] || {}), file: e.target.files[0] }
+                              }))}
+                              className="w-full text-[10px] file:mr-2 file:py-1 file:px-2 file:rounded file:border-0 file:bg-indigo-50 file:text-indigo-700 file:font-bold bg-white border border-slate-200 rounded-lg p-1"
+                            />
+                          </div>
+                          <input
+                            type="text"
+                            placeholder="Notes for Project Manager (e.g. 30-day clause due in 5 days)..."
+                            value={pForm.remarks || ''}
+                            onChange={(e) => setBalancePacketForms(prev => ({
+                              ...prev,
+                              [item.po_number]: { ...(prev[item.po_number] || {}), remarks: e.target.value }
+                            }))}
+                            className="w-full text-xs px-2.5 py-1.5 border border-slate-200 rounded-lg bg-white outline-none"
+                          />
+                          <Button
+                            variant="primary"
+                            disabled={balancePacketSubmitting === item.po_number}
+                            onClick={() => handleSendBalanceToPM(item)}
+                            className="w-full bg-[#2c2a57] hover:bg-slate-800 text-xs py-2.5 shadow-sm"
+                          >
+                            <Send size={13} className="mr-1.5 inline" />
+                            {balancePacketSubmitting === item.po_number
+                              ? 'Dispatching Packet...'
+                              : 'Send Docs & Payment History to PM for Approval'}
+                          </Button>
+                        </>
+                      )}
+                    </div>
+                  </Card>
+                );
+              })}
+            </div>
+          )}
         </div>
       )}
 
@@ -1124,13 +2140,11 @@ export default function PurchaseExecutiveDashboard({ currentUser }) {
                                 <p className="text-slate-600 font-mono mt-1">Cell No.: {primaryLine.vendor_contact || "N/A"}</p>
                                 <p className="text-slate-600 font-mono">EMAIL:- {primaryLine.vendor_email || "N/A"}</p>
                               </div>
-
                               <div contentEditable="true" className="space-y-1 avoid-break w-full">
                                 <p className="font-bold text-sm text-slate-900 mt-4">Subject: Purchase Order for {primaryLine.product_description?.split(' ')[0] || 'Materials'}.</p>
                                 <p className="text-xs text-slate-700 mt-2">Dear Sir,</p>
                                 <p className="text-xs text-slate-700">With reference to Quotation Dated {primaryLine.contract_start_date ? new Date(primaryLine.contract_start_date).toLocaleDateString() : 'recent submission'}, and subsequent discussion, we are pleased to inform you that company has decided to place order for the supply of {primaryLine.product_description || 'goods'} with your company.</p>
                               </div>
-
                               <div className="avoid-break mt-4 w-full">
                                 <table className="w-full text-left border-collapse border border-slate-400 table-fixed">
                                   <thead>
@@ -1172,7 +2186,6 @@ export default function PurchaseExecutiveDashboard({ currentUser }) {
                                   </tbody>
                                 </table>
                               </div>
-
                               <div className="grid grid-cols-12 gap-2 text-[11px] leading-tight text-slate-800 mt-6 avoid-break w-full" contentEditable="true">
                                 <div className="col-span-1 font-bold">a)</div>
                                 <div className="col-span-3 font-bold uppercase">TERMS OF PAYMENTS</div>
@@ -1186,7 +2199,6 @@ export default function PurchaseExecutiveDashboard({ currentUser }) {
                                 <div className="col-span-3 font-bold uppercase">PROJECT</div>
                                 <div className="col-span-8 font-bold">{selectedHistoryTicket.project_name}</div>
                               </div>
-
                               <p className="font-bold text-[11px] mt-4 avoid-break w-full">Our GST Registration no.: 27AAACA3640H1Z0 (Please Confirm the GST No. Before the Preparation of Invoices.)</p>
                               
                               <div contentEditable="true" className="pt-4 text-[11px] leading-relaxed text-slate-800 space-y-3 w-full">
@@ -1214,7 +2226,6 @@ export default function PurchaseExecutiveDashboard({ currentUser }) {
                               </div>
                             </div>
                           )}
-
                           {/* ========================================================= */}
                           {/* 🚜 2. VEHICLE RENTAL PO */}
                           {/* ========================================================= */}
@@ -1230,7 +2241,6 @@ export default function PurchaseExecutiveDashboard({ currentUser }) {
                                 <p className="text-xs mt-2">With reference to your quotation the quoted price, we are pleased to inform you that M/s. Aarvi Encon Ltd has decided to place order for Hiring Vehicle with you as per the terms & conditions mentioned in this contract.</p>
                                 <p className="text-xs mt-2">Mr. {primaryLine.vendor_name} hereinafter referred to as the "Contractor" of Vehicle, and M/s. Aarvi Encon Ltd hereinafter referred to as the "Client".</p>
                               </div>
-
                               <p className="font-bold text-slate-900 tracking-wider text-[12px] mt-6 avoid-break w-full">Article 1</p>
                               <p className="text-xs -mt-2 avoid-break w-full">The subject of the present Contract is the vehicle owned by the Contractor having the following characteristics & providing services for the following sites as & when required:-</p>
                               
@@ -1259,7 +2269,6 @@ export default function PurchaseExecutiveDashboard({ currentUser }) {
                                 </table>
                                 <p className="text-[11px] font-bold text-slate-900 mt-2">GST Extra as applicable</p>
                               </div>
-
                               <div contentEditable="true" className="text-[11px] space-y-3 pt-4 leading-relaxed text-slate-800 outline-none rounded w-full">
                                 <p className="font-bold text-[12px] avoid-break">NOTE: -</p>
                                 <p className="avoid-break">1. Duty hrs shall be as per site schedule.</p>
@@ -1288,7 +2297,6 @@ export default function PurchaseExecutiveDashboard({ currentUser }) {
                                   <p className="font-bold text-[12px] underline">Article 3</p>
                                   <p className="mt-1">The monthly rental rate shall be as above.</p>
                                 </div>
-
                                 <div className="pt-2 avoid-break">
                                   <p className="font-bold text-[12px] underline">Article 4</p>
                                   <p className="mt-1">The Contractor shall be responsible for any and all tax liabilities, either related to ownership of the vehicle or deriving from the rental contract, in accordance with the legislation of Government of India from time to time and location to location.</p>
@@ -1298,7 +2306,6 @@ export default function PurchaseExecutiveDashboard({ currentUser }) {
                                   <p className="font-bold text-[12px] underline">Article 5</p>
                                   <p className="mt-1">The Client shall not be responsible for any damages caused by third parties, viz., violent public demonstration, or natural disaster and any breakdown of the vehicle.<br/>The Contractor shall repair immediately, if any and all damages caused during the said contract period and the cost / replacement / stand by vehicle cost will be paid you & the services should not affect the Client business, anyway.</p>
                                 </div>
-
                                 <div className="pt-2 avoid-break">
                                   <p className="font-bold text-[12px] underline">Article 6</p>
                                   <p className="mt-1">The vehicle is to be delivered in good condition; driver and all documents related to the vehicle shall be in order.</p>
@@ -1343,7 +2350,6 @@ export default function PurchaseExecutiveDashboard({ currentUser }) {
                               </div>
                             </div>
                           )}
-
                           {/* ========================================================= */}
                           {/* 🏢 3. GUEST HOUSE ACCOMMODATION */}
                           {/* ========================================================= */}
@@ -1359,7 +2365,6 @@ export default function PurchaseExecutiveDashboard({ currentUser }) {
                                 <p className="text-xs mt-2">With reference to your quotation of the quoted price, we are pleased to inform you that M/s. Aarvi Encon Ltd has decided to place an order to rent a Guest House with you as per the terms & conditions mentioned in this contract.</p>
                                 <p className="text-xs mt-2">Mr. {primaryLine.vendor_name}, hereinafter referred to as the "Contractor" of the Guest House and M/s. Aarvi Encon Ltd, hereinafter referred to as the "Client".</p>
                               </div>
-
                               <p className="font-bold text-slate-900 tracking-wider text-[12px] mt-6 avoid-break w-full">Article 1</p>
                               <p className="text-xs -mt-2 avoid-break w-full">The subject of the present Contract is the Guest House owned by the Contractor, having the following characteristics & providing service for the following sites as & when required:-</p>
                               
@@ -1392,7 +2397,6 @@ export default function PurchaseExecutiveDashboard({ currentUser }) {
                                 </table>
                                 <p className="text-[11px] text-slate-900 mt-2 font-bold">NOTE: -<br/>1. All rooms and washrooms should be properly available and in a hygienic condition at the time of shifting candidates.</p>
                               </div>
-
                               <div contentEditable="true" className="text-[11px] space-y-3 pt-4 leading-relaxed text-slate-800 outline-none rounded w-full">
                                 <div className="avoid-break">
                                   <p className="font-bold text-[12px] underline">Article 2</p>
@@ -1443,7 +2447,6 @@ export default function PurchaseExecutiveDashboard({ currentUser }) {
                               </div>
                             </div>
                           )}
-
                           {/* ========================================================= */}
                           {/* 🍱 4. FOOD SUPPLY PO */}
                           {/* ========================================================= */}
@@ -1458,7 +2461,6 @@ export default function PurchaseExecutiveDashboard({ currentUser }) {
                                 <p className="text-slate-900 font-bold mt-2">Subject: Purchase Order for Food.</p>
                                 <p className="text-[12px] mt-4 leading-relaxed">With reference to your Quotation, dated {primaryLine.contract_start_date ? new Date(primaryLine.contract_start_date).toLocaleDateString('en-GB').replace(/\//g, '.') : `26.05.${currentYear}`}, and the subsequent discussion with our Mr Kishor Nikam (BUSINESS DEVELOPMENT), we are pleased to inform you that M/s. Aarvi Encon Ltd has decided to place an order for the supply of Food as mentioned below:-</p>
                               </div>
-
                               <div className="pl-6 py-6 font-bold text-[13px] text-slate-900 space-y-4 border-l-4 border-slate-300 ml-4 my-6 avoid-break w-full" contentEditable="true">
                                 {historyPoItems.map((item, idx) => (
                                   <p key={idx} className="break-words">{item.product_description} Rate Rs. {item.unit_price || item.base_total_value}/- {item.special_terms || 'per meal'}.</p>
@@ -1467,13 +2469,11 @@ export default function PurchaseExecutiveDashboard({ currentUser }) {
                                    <p>Sunday Rate Rs. {historyPoItems[0].unit_price ? historyPoItems[0].unit_price + 40 : 300}/- per meal Special Dinner.</p>
                                 )}
                               </div>
-
                               <div className="text-[12px] space-y-2 mt-4 avoid-break w-full" contentEditable="true">
                                 <p><strong>Terms of payment:-</strong> {primaryLine.payment_terms || "100% payment to be made against submission of Invoices"}</p>
                                 <p><strong>Project Name:</strong> {selectedHistoryTicket.project_name}</p>
                                 <p><strong>Our GST Registration no.:</strong> 27AAACA3640H1Z0 (Please Confirm the GST No. Before the Preparation of Invoices.)</p>
                               </div>
-
                               <div className="pt-6 text-[12px] leading-relaxed text-slate-800 space-y-4 w-full" contentEditable="true">
                                 <p className="font-bold underline mb-4 avoid-break">The placement of work Order is subject to the following Terms & Conditions:-</p>
                                 
@@ -1501,7 +2501,6 @@ export default function PurchaseExecutiveDashboard({ currentUser }) {
                               </div>
                             </div>
                           )}
-
                           {/* ========================================================= */}
                           {/* 💻 5. SUBSCRIPTION & IT WORK PO */}
                           {/* ========================================================= */}
@@ -1515,13 +2514,11 @@ export default function PurchaseExecutiveDashboard({ currentUser }) {
                                 <p className="text-slate-600 font-mono mt-1">Cell No.: {primaryLine.vendor_contact || "N/A"}</p>
                                 <p className="text-slate-600 font-mono">EMAIL:- {primaryLine.vendor_email || "N/A"}</p>
                               </div>
-
                               <div contentEditable="true" className="space-y-1 avoid-break w-full">
                                 <p className="font-bold text-sm text-slate-900 mt-4">Subject: Subscription Agreement for {primaryLine.product_description?.split(' ')[0] || 'Software/IT Services'}.</p>
                                 <p className="text-xs text-slate-700 mt-2">Dear Sir,</p>
                                 <p className="text-xs text-slate-700">With reference to Quotation Dated {primaryLine.contract_start_date ? new Date(primaryLine.contract_start_date).toLocaleDateString() : 'recent submission'}, and subsequent discussion, we are pleased to inform you that company has decided to place order for the supply of {primaryLine.product_description || 'IT Services'} with your company.</p>
                               </div>
-
                               <div className="avoid-break mt-4 w-full">
                                 <table className="w-full text-left border-collapse border border-slate-400 table-fixed">
                                   <thead>
@@ -1563,7 +2560,6 @@ export default function PurchaseExecutiveDashboard({ currentUser }) {
                                   </tbody>
                                 </table>
                               </div>
-
                               <div className="grid grid-cols-12 gap-2 text-[11px] leading-tight text-slate-800 mt-6 avoid-break w-full" contentEditable="true">
                                 <div className="col-span-1 font-bold">a)</div>
                                 <div className="col-span-3 font-bold uppercase">TERMS OF PAYMENTS</div>
@@ -1577,7 +2573,6 @@ export default function PurchaseExecutiveDashboard({ currentUser }) {
                                 <div className="col-span-3 font-bold uppercase">PROJECT</div>
                                 <div className="col-span-8 font-bold">{selectedHistoryTicket.project_name}</div>
                               </div>
-
                               <p className="font-bold text-[11px] mt-4 avoid-break w-full">Our GST Registration no.: 27AAACA3640H1Z0 (Please Confirm the GST No. Before the Preparation of Invoices.)</p>
                               
                               <div contentEditable="true" className="pt-4 text-[11px] leading-relaxed text-slate-800 space-y-3 w-full">
@@ -1605,7 +2600,6 @@ export default function PurchaseExecutiveDashboard({ currentUser }) {
                               </div>
                             </div>
                           )}
-
                           {/* 🎯 UNIVERSAL 2-COLUMN SIGNATURE STRIP */}
                           <div className="pt-16 mt-16 flex justify-between items-end text-xs font-sans relative z-10 avoid-break w-full" contentEditable="false">
                             <div className="w-64 text-left space-y-1">
@@ -1618,7 +2612,6 @@ export default function PurchaseExecutiveDashboard({ currentUser }) {
                                 AEL-04-IMSF-PURCH-004
                               </div>
                             )}
-
                             <div className="w-64 text-right space-y-1">
                               <p className="text-[11px] text-slate-800 mb-10 text-center">{selectedHistoryTicket.category === 'GOODS' ? 'Signature & Seal of the Supplier' : 'Signature & seal of the contractor'}<br/>{selectedHistoryTicket.category === 'GOODS' ? 'Accepted & Agreed of the above Said Terms and Conditions' : 'accepted & agreed of the above said terms & conditions'}</p>
                               <span className="text-[11px] font-black text-slate-900 uppercase tracking-wide block border-t border-slate-400 pt-2 text-center">Accepted by {selectedHistoryTicket.category === 'GOODS' ? 'Supplier' : 'Contractor'}</span>
@@ -1672,7 +2665,6 @@ export default function PurchaseExecutiveDashboard({ currentUser }) {
                   </div>
                 </Card>
               )}
-
             </div>
           </div>
         </div>

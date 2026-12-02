@@ -74,6 +74,13 @@ class Quotation(Base):
     freight_charges = Column(Numeric(12, 2), nullable=True)
     time_of_delivery = Column(String, nullable=True)
     payment_terms = Column(String, nullable=True)
+
+    # 🎯 UPDATE #2: Milestone Payment Clauses & ARC Reference
+    advance_percentage = Column(Float, default=0.0)
+    balance_due_days = Column(Integer, default=0)
+    arc_id = Column(Integer, nullable=True)
+    arc_number = Column(String(100), nullable=True)
+
     contract_start_date = Column(Date, nullable=True)
     contract_end_date = Column(Date, nullable=True)
     file_url = Column(String, nullable=True)
@@ -92,7 +99,7 @@ class Quotation(Base):
     base_total_value = Column(Numeric(12, 2), default=0.00)
     net_amount_payable = Column(Numeric(12, 2), default=0.00)
 
-    # 🎯 NEW: Unified Recurring / Subscription Fields
+    # 🎯 Unified Recurring / Subscription Fields
     is_recurring = Column(Boolean, default=False)
     recurring_type = Column(String, default="FIXED_LEASE")
     billing_cycle = Column(String, default="MONTHLY")
@@ -100,7 +107,7 @@ class Quotation(Base):
     monthly_rate = Column(Numeric(12, 2), default=0.00)
     approved_spending_cap = Column(Numeric(12, 2), default=0.00)
 
-    # 🎯 NEW: Financial Offset & Trigger Constraints
+    # 🎯 Financial Offset & Trigger Constraints
     security_deposit_amount = Column(Float, default=0.0)
     billing_trigger_date = Column(Integer, default=5)
 
@@ -144,13 +151,23 @@ class PurchaseOrder(Base):
 
     disbursed_amount = Column(Numeric(12, 2), default=0.00)
 
-    # 🎯 NEW: Accounts Tax Tracking
+    # 🎯 Accounts Tax Tracking
     tds_deducted = Column(Numeric(12, 2), default=0.00)
 
-    # 🎯 NEW: GST Portal Verification Flow
+    # 🎯 GST Portal Verification Flow
     gst_status = Column(String, default="Pending")
     gst_clearance_date = Column(String, nullable=True)
     gst_verified_by = Column(String, nullable=True)
+
+    # 🎯 UPDATE #2: ARC Call-Off & Milestone Balance PM Approval Gate
+    arc_id = Column(Integer, nullable=True)
+    arc_number = Column(String(100), nullable=True)
+    advance_percentage = Column(Float, default=0.0)
+    balance_due_days = Column(Integer, default=0)
+    balance_due_date = Column(String(50), nullable=True)
+    balance_pm_status = Column(String(50), default="NONE")  # "NONE", "PENDING_PM", "APPROVED", "CLEARED"
+    balance_invoice_url = Column(Text, nullable=True)
+    balance_remarks = Column(Text, nullable=True)
 
 
 class Vendor(Base):
@@ -163,12 +180,12 @@ class Vendor(Base):
     email = Column(String)
     is_active = Column(Boolean, default=True)
 
-    # 🎯 NEW: Financial & Tax Identifiers
+    # 🎯 Financial & Tax Identifiers
     gst_number = Column(String, nullable=True)
     pan_number = Column(String, nullable=True)
     bank_details = Column(Text, nullable=True)
 
-    # 🎯 NEW: 7-Slot Document Vault URLs
+    # 🎯 7-Slot Document Vault URLs
     aadhar_url = Column(String, nullable=True)
     pan_url = Column(String, nullable=True)
     reg_cert_url = Column(String, nullable=True)
@@ -179,7 +196,7 @@ class Vendor(Base):
 
 
 # =====================================================================
-# 🎯 UPDATED: EMPLOYEE & VENDOR SITE EXPENSE + PM APPROVAL + RECOVERY
+# 🎯 UPDATE #1: EMPLOYEE & VENDOR SITE EXPENSE + PM APPROVAL + RECOVERY
 # =====================================================================
 class ExpenseClaim(Base):
     __tablename__ = "expense_claims"
@@ -211,7 +228,7 @@ class ExpenseClaim(Base):
     vendor_invoice_no = Column(String(255), nullable=True)
 
     # Expense Details
-    expense_category = Column(String, nullable=False)  # e.g., 'Daily Allowance', 'Transport', 'Food', 'Vendor Spot Bill'
+    expense_category = Column(String, nullable=False)
     total_amount = Column(Numeric(12, 2), nullable=False)
     remarks = Column(Text, nullable=True)
     receipt_url = Column(String, nullable=True)
@@ -230,4 +247,65 @@ class ExpenseClaim(Base):
     is_recovered = Column(Boolean, default=False)
     recovered_at = Column(DateTime, nullable=True)
 
+    created_at = Column(DateTime, default=get_ist_time)
+
+
+# =====================================================================
+# 🎯 UPDATE #2: ANNUAL RATE CONTRACTS (ARC) & DRAWDOWN LEDGER
+# =====================================================================
+class RateContract(Base):
+    __tablename__ = "rate_contracts"
+
+    id = Column(Integer, primary_key=True, index=True, autoincrement=True)
+    arc_number = Column(String(100), unique=True, nullable=False, index=True)
+
+    vendor_name = Column(String(255), nullable=False)
+    vendor_address = Column(Text, nullable=True)
+    vendor_contact = Column(String(100), nullable=True)
+    vendor_email = Column(String(255), nullable=True)
+
+    product_description = Column(Text, nullable=False)
+    make_brand = Column(String(255), nullable=True)
+    unit_price = Column(Numeric(12, 2), nullable=False)
+    gst_percentage = Column(Numeric(5, 2), default=18.0)
+
+    total_quantity = Column(Integer, nullable=False)
+    remaining_quantity = Column(Integer, nullable=False)
+
+    valid_from = Column(String(50), nullable=True)
+    valid_until = Column(String(50), nullable=True)
+
+    payment_terms = Column(Text, nullable=True)
+    advance_percentage = Column(Float, default=0.0)
+    balance_due_days = Column(Integer, default=0)
+
+    contract_file_url = Column(Text, nullable=True)
+    remarks = Column(Text, nullable=True)
+    is_active = Column(Boolean, default=True)
+    created_by = Column(String(255), nullable=True)
+    created_at = Column(DateTime, default=get_ist_time)
+
+
+class RateContractDrawdown(Base):
+    __tablename__ = "rate_contract_drawdowns"
+
+    id = Column(Integer, primary_key=True, index=True, autoincrement=True)
+    arc_id = Column(Integer, ForeignKey("rate_contracts.id", ondelete="CASCADE"), nullable=False)
+    arc_number = Column(String(100), nullable=False, index=True)
+
+    ticket_number = Column(String(100), nullable=False, index=True)
+    po_number = Column(String(100), nullable=True)
+    project_code = Column(String(100), nullable=True)
+    project_name = Column(String(255), nullable=True)
+    item_index = Column(Integer, nullable=True)
+
+    quantity_drawn = Column(Integer, nullable=False)
+    balance_after = Column(Integer, nullable=False)
+
+    invoice_no = Column(String(100), nullable=True)
+    invoice_date = Column(String(50), nullable=True)
+    invoice_url = Column(Text, nullable=True)
+    remarks = Column(Text, nullable=True)
+
+    created_by = Column(String(255), nullable=True)
     created_at = Column(DateTime, default=get_ist_time)

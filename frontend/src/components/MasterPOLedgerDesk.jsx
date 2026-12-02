@@ -6,19 +6,27 @@ import {
   Calendar, ArrowLeft, Clock, Edit, Eye, X, Printer, Filter,
   UploadCloud, Paperclip, Trash2, FileText, CheckCircle2,
   ShieldAlert, AlertOctagon, Wallet, ExternalLink, Download, Scissors, RefreshCw, AlertTriangle,
-  Receipt, DollarSign, Tag, CheckSquare
+  Receipt, DollarSign, Tag, CheckSquare, Building2, User, Layers, Send
 } from 'lucide-react';
 import { Card, Button, StatusBadge, Input } from './ui/SharedUI';
 
 const API_BASE_URL = "https://aarvi-procure-system.onrender.com/api";
 
 export default function MasterPOLedgerDesk({ currentUser }) {
+  const storedSession = localStorage.getItem('aarvi_session') || sessionStorage.getItem('aarvi_session');
+  const sessionUser = storedSession ? JSON.parse(storedSession) : {};
+  const activeUser = currentUser || sessionUser;
+  const currentUserId = activeUser?.id || null;
+  const currentUserName = activeUser?.name || "System User";
+  const currentUserRole = activeUser?.role || "";
+
   // 🎯 3-TAB ARCHITECTURE: 'ledger' | 'employee_claims' | 'renewals'
   const [activeMasterTab, setActiveMasterTab] = useState('ledger'); 
   
   const [ledgerList, setLedgerList] = useState([]);
   const [expiringContracts, setExpiringContracts] = useState([]); 
   const [employeeClaims, setEmployeeClaims] = useState([]);
+  const [registeredProjects, setRegisteredProjects] = useState([]);
   const [loading, setLoading] = useState(false);
   const [claimsLoading, setClaimsLoading] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
@@ -29,8 +37,10 @@ export default function MasterPOLedgerDesk({ currentUser }) {
   
   // 🎯 Modal Preview State
   const [previewDoc, setPreviewDoc] = useState(null);
+
   // Store dynamically fetched history logs for expanded rows
   const [rowLogs, setRowLogs] = useState({});
+
   // Filter Dropdown Selection States
   const [selectedProjectFilter, setSelectedProjectFilter] = useState('ALL');
   const [selectedTimeFilter, setSelectedTimeFilter] = useState('ALL'); 
@@ -48,9 +58,12 @@ export default function MasterPOLedgerDesk({ currentUser }) {
   // 🎯 Form states for Billing Date Editor
   const [editingBillingDate, setEditingBillingDate] = useState({});
   const [billingDateForms, setBillingDateForms] = useState({});
+
+  // 🎯 Milestone Balance Packet Request State (Purchase -> PM)
+  const [sendingBalancePo, setSendingBalancePo] = useState(null);
   
-  const isPurchaseExecutive = currentUser?.role === 'Purchase Executive';
-  const isManagerOrDirector = ['Director', 'Project Manager', 'Admin', 'IT Manager'].includes(currentUser?.role);
+  const isPurchaseExecutive = currentUserRole === 'Purchase Executive';
+  const isManagerOrDirector = ['Director', 'Project Manager', 'Admin', 'IT Manager'].includes(currentUserRole);
   
   const canViewAll = [
     'Director', 
@@ -59,24 +72,40 @@ export default function MasterPOLedgerDesk({ currentUser }) {
     'Accounts', 
     'Accounts Executive', 
     'Finance Manager',
+    'Invoice Team',
     'IT Manager'
-  ].includes(currentUser?.role);
+  ].includes(currentUserRole);
+
+  const fetchProjectsDirectory = useCallback(async () => {
+    try {
+      const res = await axios.get(`${API_BASE_URL}/projects`);
+      if (Array.isArray(res.data)) setRegisteredProjects(res.data);
+    } catch (err) {
+      console.error("Failed to fetch project directory", err);
+    }
+  }, []);
 
   const fetchLedgerPOs = useCallback(async () => {
     setLoading(true);
     try {
-      const res = await axios.get(`${API_BASE_URL}/purchase-orders/finalized`);
-      setLedgerList(res.data);
+      const res = await axios.get(`${API_BASE_URL}/purchase-orders/finalized`, {
+        params: {
+          user_id: currentUserId || undefined,
+          user_role: currentUserRole || undefined
+        }
+      });
+      const list = Array.isArray(res.data) ? res.data : [];
+      setLedgerList(list);
       
       const initialForms = {};
       const initialTaxForms = {};
       const initialPoFileForms = {};
       
-      res.data.forEach(po => {
+      list.forEach(po => {
         initialForms[po.po_number] = {
           invoice_no: po.invoice_no || '',
           invoice_date: po.invoice_date || '',
-          payment_terms: po.invoice_duration || '', 
+          payment_terms: po.invoice_duration || po.payment_terms || '', 
           file: null
         };
         
@@ -98,12 +127,12 @@ export default function MasterPOLedgerDesk({ currentUser }) {
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [currentUserId, currentUserRole]);
 
   const fetchExpiringContracts = useCallback(async () => {
     try {
       const res = await axios.get(`${API_BASE_URL}/purchase-orders/expiring`);
-      setExpiringContracts(res.data);
+      setExpiringContracts(Array.isArray(res.data) ? res.data : []);
     } catch (err) {
       console.error("Error fetching expiring contracts", err);
     }
@@ -112,31 +141,46 @@ export default function MasterPOLedgerDesk({ currentUser }) {
   const fetchEmployeeClaims = useCallback(async () => {
     setClaimsLoading(true);
     try {
-      const res = await axios.get(`${API_BASE_URL}/expenses/project-ledger`);
-      setEmployeeClaims(res.data);
+      const res = await axios.get(`${API_BASE_URL}/expenses/all`, {
+        params: {
+          user_id: currentUserId || undefined,
+          user_role: currentUserRole || undefined
+        }
+      });
+      setEmployeeClaims(Array.isArray(res.data) ? res.data : []);
     } catch (err) {
-      console.error("Error fetching employee expense claims ledger", err);
+      console.error("Error fetching site expense claims ledger", err);
     } finally {
       setClaimsLoading(false);
     }
-  }, []);
+  }, [currentUserId, currentUserRole]);
 
   useEffect(() => {
     let isMounted = true;
     const timer = setTimeout(() => {
       if (isMounted) {
+        fetchProjectsDirectory();
         if (activeMasterTab === 'ledger') fetchLedgerPOs();
         if (activeMasterTab === 'renewals') fetchExpiringContracts();
         if (activeMasterTab === 'employee_claims') fetchEmployeeClaims();
       }
     }, 0);
     return () => { isMounted = false; clearTimeout(timer); };
-  }, [activeMasterTab, fetchLedgerPOs, fetchExpiringContracts, fetchEmployeeClaims]);
+  }, [activeMasterTab, fetchLedgerPOs, fetchExpiringContracts, fetchEmployeeClaims, fetchProjectsDirectory]);
 
-  // Load claims on mount in parallel for KPI computations
+  // Load POs & claims on mount in parallel so unified KPI cards stay accurate across tabs
   useEffect(() => {
+    fetchLedgerPOs();
     fetchEmployeeClaims();
-  }, [fetchEmployeeClaims]);
+  }, [fetchLedgerPOs, fetchEmployeeClaims]);
+
+  const resolveProjectName = useCallback((code, existingName) => {
+    if (existingName && existingName.trim() && existingName !== code) return existingName;
+    const fromLedger = ledgerList.find(p => p.project_code === code && p.project_name);
+    if (fromLedger) return fromLedger.project_name;
+    const fromReg = registeredProjects.find(p => p.project_code === code);
+    return fromReg ? fromReg.project_name : '';
+  }, [ledgerList, registeredProjects]);
 
   const toggleExpandRow = async (poNumber, ticketNumber) => {
     const isCurrentlyExpanded = !!expandedRows[poNumber];
@@ -182,7 +226,7 @@ export default function MasterPOLedgerDesk({ currentUser }) {
     if (!window.confirm(`WARNING: You are about to permanently truncate PO ${poNumber} to ${actualMonthsUsed} months and adjust ₹${depositAdjusted} from the final payout. This will close the contract. Proceed?`)) return;
     try {
       await axios.put(`${API_BASE_URL}/purchase-orders/${poNumber}/truncate`, {
-        user_name: currentUser?.name || "System User",
+        user_name: currentUserName,
         remarks: remarks,
         actual_months_used: parseInt(actualMonthsUsed),
         deposit_adjusted_amount: parseFloat(depositAdjusted)
@@ -191,6 +235,31 @@ export default function MasterPOLedgerDesk({ currentUser }) {
       fetchLedgerPOs();
     } catch (err) {
       alert("Failed to truncate contract: " + (err.response?.data?.detail || "System Error"));
+    }
+  };
+
+  // 🎯 SEND PENDING MILESTONE BALANCE FOR PM APPROVAL DIRECTLY FROM LEDGER
+  const handleQuickSendBalanceToPM = async (po) => {
+    const note = prompt(
+      `Forward pending balance (₹${Math.max(0, (po.grand_total || 0) - (po.disbursed_amount || 0)).toLocaleString('en-IN')}) for ${po.po_number} to Project Manager with full payment history? Add optional remark:`,
+      `Pending balance payout under terms (${po.payment_terms}) routed for PM clearance.`
+    );
+    if (note === null) return;
+    setSendingBalancePo(po.po_number);
+    try {
+      const formData = new FormData();
+      formData.append('user_name', currentUserName);
+      formData.append('invoice_no', po.tax_invoice_no || po.invoice_no || '');
+      formData.append('remarks', note);
+      await axios.post(`${API_BASE_URL}/purchase-orders/${po.po_number}/request-balance-pm-approval`, formData, {
+        headers: { 'Content-Type': 'multipart/form-data' }
+      });
+      alert(`Pending balance packet for ${po.po_number} sent to Project Manager for approval!`);
+      fetchLedgerPOs();
+    } catch (err) {
+      alert(err.response?.data?.detail || "Failed to dispatch balance approval request to PM.");
+    } finally {
+      setSendingBalancePo(null);
     }
   };
 
@@ -204,8 +273,8 @@ export default function MasterPOLedgerDesk({ currentUser }) {
     }
     try {
       await axios.put(`${API_BASE_URL}/purchase-orders/${poNumber}/renew`, {
-        user_name: currentUser?.name || "System User",
-        user_role: currentUser?.role || "Manager",
+        user_name: currentUserName,
+        user_role: currentUserRole || "Manager",
         additional_months: parseInt(formState.months),
         new_end_date: formState.endDate,
         remarks: formState.remarks
@@ -232,7 +301,7 @@ export default function MasterPOLedgerDesk({ currentUser }) {
         return;
       }
       await axios.put(`${API_BASE_URL}/purchase-orders/${poNumber}/billing-date`, {
-        user_name: currentUser?.name || "System User",
+        user_name: currentUserName,
         billing_trigger_date: newDate
       });
       alert("Billing cycle successfully updated.");
@@ -373,7 +442,7 @@ export default function MasterPOLedgerDesk({ currentUser }) {
     return ledgerList.filter(po => {
       // 1. Role Based Filtering
       if (!canViewAll) {
-        if (po.pm_id !== currentUser?.id && po.project_manager !== currentUser?.name) return false;
+        if (po.pm_id !== currentUserId && po.project_manager !== currentUserName) return false;
       } else {
         if (selectedPMFilter !== 'ALL' && po.project_manager !== selectedPMFilter) return false;
       }
@@ -384,39 +453,53 @@ export default function MasterPOLedgerDesk({ currentUser }) {
       // 3. Search Bar
       if (searchQuery) {
         const search = searchQuery.toLowerCase();
-        const matchesSearch = po.po_number.toLowerCase().includes(search) ||
-          po.project_code.toLowerCase().includes(search) ||
-          po.project_name.toLowerCase().includes(search) ||
-          po.vendor_name.toLowerCase().includes(search);
+        const matchesSearch =
+          (po.po_number || '').toLowerCase().includes(search) ||
+          (po.ticket_number || '').toLowerCase().includes(search) ||
+          (po.project_code || '').toLowerCase().includes(search) ||
+          (po.project_name || '').toLowerCase().includes(search) ||
+          (po.vendor_name || '').toLowerCase().includes(search) ||
+          (po.arc_number || '').toLowerCase().includes(search);
         if (!matchesSearch) return false;
       }
       
       return true;
     });
-  }, [ledgerList, selectedProjectFilter, selectedTimeFilter, selectedPMFilter, searchQuery, currentUser, canViewAll]);
+  }, [ledgerList, selectedProjectFilter, selectedTimeFilter, selectedPMFilter, searchQuery, currentUserId, currentUserName, canViewAll]);
 
-  // 🎯 FILTERED EMPLOYEE CLAIMS
+  // 🎯 FILTERED SITE CLAIMS (EMPLOYEE & VENDOR)
   const filteredClaims = useMemo(() => {
     return employeeClaims.filter(c => {
+      if (!canViewAll) {
+        // Backend already scopes PM claims, keep safety check if assigned_pm_id exists
+        if (c.assigned_pm_id && Number(c.assigned_pm_id) !== Number(currentUserId)) return false;
+      } else {
+        if (selectedPMFilter !== 'ALL' && (c.project_manager_name || '') !== selectedPMFilter) return false;
+      }
+
       if (selectedProjectFilter !== 'ALL' && c.project_code !== selectedProjectFilter) return false;
       if (selectedTimeFilter === '6_MONTHS' && !isWithinLast6Months(c.created_at)) return false;
 
       if (searchQuery) {
         const search = searchQuery.toLowerCase();
+        const pName = resolveProjectName(c.project_code, c.project_name);
         const matches = 
-          c.claim_number.toLowerCase().includes(search) ||
-          c.project_code.toLowerCase().includes(search) ||
-          c.emp_name.toLowerCase().includes(search) ||
-          c.emp_code.toLowerCase().includes(search) ||
-          c.expense_category.toLowerCase().includes(search) ||
+          (c.claim_number || '').toLowerCase().includes(search) ||
+          (c.project_code || '').toLowerCase().includes(search) ||
+          pName.toLowerCase().includes(search) ||
+          (c.emp_name || '').toLowerCase().includes(search) ||
+          (c.emp_code || '').toLowerCase().includes(search) ||
+          (c.vendor_name || '').toLowerCase().includes(search) ||
+          (c.vendor_invoice_no || '').toLowerCase().includes(search) ||
+          (c.expense_category || '').toLowerCase().includes(search) ||
           (c.client_invoice_no && c.client_invoice_no.toLowerCase().includes(search));
         if (!matches) return false;
       }
       return true;
     });
-  }, [employeeClaims, selectedProjectFilter, selectedTimeFilter, searchQuery]);
+  }, [employeeClaims, selectedProjectFilter, selectedTimeFilter, selectedPMFilter, searchQuery, canViewAll, currentUserId, resolveProjectName]);
 
-  // 🎯 UNIFIED METRICS: Combining Vendor POs + Employee Claims
+  // 🎯 UNIFIED METRICS: Combining Vendor POs + Non-Rejected Site Claims
   const analyticsMetrics = useMemo(() => {
     let poSpend = 0;
     let reimbursablePO = 0;
@@ -424,17 +507,17 @@ export default function MasterPOLedgerDesk({ currentUser }) {
     const projectCodes = new Set();
     
     filteredLedger.forEach(po => {
-      poSpend += po.grand_total;
-      projectCodes.add(po.project_code);
+      poSpend += (po.grand_total || 0);
+      if (po.project_code) projectCodes.add(po.project_code);
       
       const itemArray = po.items || [];
       if (itemArray.length === 0) {
-        nonReimbursablePO += po.grand_total; 
+        nonReimbursablePO += (po.grand_total || 0); 
       } else {
         const reimbursableCount = itemArray.filter(i => i.is_reimbursable).length;
         const ratio = reimbursableCount / itemArray.length;
-        reimbursablePO += po.grand_total * ratio;
-        nonReimbursablePO += po.grand_total * (1 - ratio);
+        reimbursablePO += (po.grand_total || 0) * ratio;
+        nonReimbursablePO += (po.grand_total || 0) * (1 - ratio);
       }
     });
 
@@ -442,9 +525,10 @@ export default function MasterPOLedgerDesk({ currentUser }) {
     let claimsBillable = 0;
     let claimsCompany = 0;
     filteredClaims.forEach(c => {
+      if (c.status === 'Rejected by PM') return;
       const amt = parseFloat(c.total_amount) || 0;
       claimsSpend += amt;
-      projectCodes.add(c.project_code);
+      if (c.project_code) projectCodes.add(c.project_code);
       if (c.is_billable_to_client) {
         claimsBillable += amt;
       } else {
@@ -455,7 +539,6 @@ export default function MasterPOLedgerDesk({ currentUser }) {
     const totalOutflow = poSpend + claimsSpend;
     const totalReimbursable = reimbursablePO + claimsBillable;
     const totalCompanyCost = nonReimbursablePO + claimsCompany;
-
     const reimbursablePercentage = totalOutflow > 0 ? (totalReimbursable / totalOutflow) * 100 : 0;
     const nonReimbursablePercentage = totalOutflow > 0 ? (totalCompanyCost / totalOutflow) * 100 : 0;
 
@@ -471,39 +554,93 @@ export default function MasterPOLedgerDesk({ currentUser }) {
     };
   }, [filteredLedger, filteredClaims]);
 
-  // Unified Project Filter Options combining both sources
+  // Unified Project Filter Options combining POs, Claims, and Project Registry with Names
   const uniqueProjectFilterOptions = useMemo(() => {
-    const set = new Set(ledgerList.map(po => po.project_code));
-    employeeClaims.forEach(c => set.add(c.project_code));
-    return ['ALL', ...Array.from(set).filter(Boolean)];
+    const map = new Map();
+    ledgerList.forEach(po => {
+      if (po.project_code) map.set(po.project_code, po.project_name || '');
+    });
+    employeeClaims.forEach(c => {
+      if (c.project_code && !map.has(c.project_code)) {
+        map.set(c.project_code, resolveProjectName(c.project_code, c.project_name));
+      }
+    });
+    return Array.from(map.entries()).map(([code, name]) => ({ code, name }));
+  }, [ledgerList, employeeClaims, resolveProjectName]);
+
+  const uniquePMOptions = useMemo(() => {
+    const set = new Set();
+    ledgerList.forEach(po => {
+      if (po.project_manager && po.project_manager !== "Pending / N/A") set.add(po.project_manager);
+    });
+    employeeClaims.forEach(c => {
+      if (c.project_manager_name && c.project_manager_name.trim()) set.add(c.project_manager_name.trim());
+    });
+    return ['ALL', ...Array.from(set).sort()];
   }, [ledgerList, employeeClaims]);
 
-  const uniquePMOptions = useMemo(() => ['ALL', ...new Set(ledgerList.map(po => po.project_manager).filter(pm => pm && pm !== "Pending / N/A"))], [ledgerList]);
-
-  // 🎯 CONTEXT-AWARE CSV EXPORT
+  // 🎯 CORPORATE REIMBURSEMENT & PO CSV EXPORT
   const handleExportToExcel = () => {
     if (activeMasterTab === 'employee_claims') {
       if (!filteredClaims || filteredClaims.length === 0) {
-        alert("No employee claims to export based on current filters.");
+        alert("No site expense claims to export based on current filters.");
         return;
       }
       const headers = [
-        "Claim Number", "Date Raised", "Project Code", "Employee Code", "Employee Name", 
-        "Expense Category", "Total Amount", "Billable to Client", "Disbursement Status", 
-        "NEFT UTR", "Paid Date", "Client Invoice No", "Recovery Status"
+        "Sr No",
+        "Claim Number",
+        "Expense Type",
+        "Date Raised",
+        "Project Code",
+        "Project Name",
+        "Project Manager",
+        "Employee / Vendor Code",
+        "Employee / Vendor Name",
+        "Vendor Bill / Inv No",
+        "Expense Category",
+        "Amount Claimed (INR)",
+        "Billable to Client",
+        "Workflow Status",
+        "NEFT / Bank UTR",
+        "Disbursed Date",
+        "Client Invoice No",
+        "Client Invoice Date",
+        "Recovery Status",
+        "Recovered Date"
       ];
-      const csvRows = filteredClaims.map(c => [
-        `"${c.claim_number}"`, `"${c.created_at}"`, `"${c.project_code}"`, `"${c.emp_code}"`, `"${c.emp_name}"`,
-        `"${c.expense_category}"`, `"${c.total_amount}"`, `"${c.is_billable_to_client ? 'YES' : 'NO'}"`, `"${c.status}"`,
-        `"${c.neft_utr || 'Pending'}"`, `"${c.paid_date || 'Unpaid'}"`, `"${c.client_invoice_no || 'N/A'}"`, `"${c.is_recovered ? 'Recovered' : 'Pending'}"`
-      ].join(','));
+      const csvRows = filteredClaims.map((c, idx) => {
+        const isVendor = c.expense_type === 'Vendor' || String(c.emp_code || '').startsWith('VND-');
+        const pName = resolveProjectName(c.project_code, c.project_name);
+        return [
+          idx + 1,
+          `"${c.claim_number || ''}"`,
+          `"${isVendor ? 'Vendor Expense' : 'Employee Expense'}"`,
+          `"${c.created_at || ''}"`,
+          `"${c.project_code || ''}"`,
+          `"${(pName || '').replace(/"/g, '""')}"`,
+          `"${(c.project_manager_name || 'N/A').replace(/"/g, '""')}"`,
+          `"${c.emp_code || ''}"`,
+          `"${(isVendor ? (c.vendor_name || c.emp_name) : c.emp_name || '').replace(/"/g, '""')}"`,
+          `"${c.vendor_invoice_no || ''}"`,
+          `"${c.expense_category || ''}"`,
+          `"${c.total_amount || 0}"`,
+          `"${c.is_billable_to_client ? 'YES (Client Reimbursable)' : 'NO (Company Cost)'}"`,
+          `"${c.status || ''}"`,
+          `"${c.neft_utr || 'Pending'}"`,
+          `"${c.paid_date || 'Unpaid'}"`,
+          `"${c.client_invoice_no || 'Pending'}"`,
+          `"${c.invoiced_date || ''}"`,
+          `"${!c.is_billable_to_client ? 'Internal Cost' : c.is_recovered ? 'Recovered' : 'Pending Recovery'}"`,
+          `"${c.recovered_date || ''}"`
+        ].join(',');
+      });
       
       const csvString = [headers.join(','), ...csvRows].join('\n');
       const blob = new Blob([csvString], { type: 'text/csv;charset=utf-8;' });
       const url = window.URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.setAttribute('href', url);
-      a.setAttribute('download', `Aarvi_Employee_Claims_${selectedProjectFilter}_${new Date().toISOString().slice(0,10)}.csv`);
+      a.setAttribute('download', `Aarvi_Site_Reimbursement_Ledger_${selectedProjectFilter}_${new Date().toISOString().slice(0,10)}.csv`);
       document.body.appendChild(a);
       a.click();
       document.body.removeChild(a);
@@ -516,8 +653,8 @@ export default function MasterPOLedgerDesk({ currentUser }) {
       return;
     }
     const headers = [
-      "PO Number", "PO Date", "Project Manager", "Project Code", "Project Name", "Vendor Name", 
-      "Product Descriptions", "Quantities", "Duration of Contract", "Payment Terms", 
+      "PO Number", "ARC Reference", "PO Date", "Project Manager", "Project Code", "Project Name", "Vendor Name", 
+      "Product Descriptions", "Quantities", "Duration of Contract", "Payment Terms", "Balance Due Date",
       "Base Amount", "GST Amount", "Total Amount", 
       "Tax Invoice No", "Tax Invoice Date", 
       "Disbursed Payment", "Remaining Balance", "Payment UTR", "Payment Date", "Current Status"
@@ -525,10 +662,10 @@ export default function MasterPOLedgerDesk({ currentUser }) {
     const csvRows = filteredLedger.map(po => {
       const products = po.items ? po.items.map(i => i.desc).join(" | ").replace(/"/g, '""') : "N/A";
       const quantities = po.items ? po.items.map(i => i.qty).join(" | ") : "0";
-      const balance = Math.max(0, po.grand_total - po.disbursed_amount);
+      const balance = Math.max(0, (po.grand_total || 0) - (po.disbursed_amount || 0));
       return [
-        `"${po.po_number}"`, `"${po.generated_at}"`, `"${po.project_manager}"`, `"${po.project_code}"`, `"${po.project_name}"`, `"${po.vendor_name}"`,
-        `"${products}"`, `"${quantities}"`, `"${po.contract_duration}"`, `"${po.payment_terms}"`,
+        `"${po.po_number}"`, `"${po.arc_number || 'Standard PO'}"`, `"${po.generated_at}"`, `"${po.project_manager}"`, `"${po.project_code}"`, `"${(po.project_name || '').replace(/"/g, '""')}"`, `"${(po.vendor_name || '').replace(/"/g, '""')}"`,
+        `"${products}"`, `"${quantities}"`, `"${po.contract_duration}"`, `"${(po.payment_terms || '').replace(/"/g, '""')}"`, `"${po.balance_due_date || ''}"`,
         `"${po.base_total}"`, `"${po.gst_amount}"`, `"${po.grand_total}"`,
         `"${po.tax_invoice_no}"`, `"${po.tax_invoice_date}"`,
         `"${po.disbursed_amount}"`, `"${balance}"`, `"${po.utr_no}"`, `"${po.payment_date}"`, `"${po.status}"`
@@ -584,7 +721,7 @@ export default function MasterPOLedgerDesk({ currentUser }) {
       <div className="flex flex-col md:flex-row justify-between items-start md:items-center border-b border-slate-200 pb-5 gap-4">
         <div>
           <h1 className="text-2xl font-extrabold text-[#2c2a57] tracking-tight">Master PO & Spend Ledger</h1>
-          <p className="text-sm text-slate-500 font-medium mt-1">Audit vendor procurements, track employee field claims, and manage contract renewals.</p>
+          <p className="text-sm text-slate-500 font-medium mt-1">Audit vendor POs & ARC drawdowns, track employee/vendor site claims, and manage contract renewals.</p>
         </div>
         
         <div className="flex flex-wrap gap-2 bg-slate-100 p-1.5 rounded-xl border border-slate-200 w-full md:w-auto">
@@ -595,17 +732,15 @@ export default function MasterPOLedgerDesk({ currentUser }) {
           >
             <Wallet size={14} className="mr-1.5 inline" /> <span>Vendor POs ({filteredLedger.length})</span>
           </Button>
-
-          {/* 🎯 NEW TAB: Employee Expense Claims Ledger */}
+          {/* 🎯 Site Expense Claims Ledger (Employee & Vendor) */}
           <Button 
             variant={activeMasterTab === 'employee_claims' ? 'primary' : 'ghost'} 
             onClick={() => setActiveMasterTab('employee_claims')} 
             className="text-[11px] md:text-xs py-2 px-3 flex-1 md:flex-none whitespace-nowrap"
           >
             <Receipt size={14} className="mr-1.5 inline" /> 
-            <span>Employee Claims ({filteredClaims.length})</span>
+            <span>Site Claims ({filteredClaims.length})</span>
           </Button>
-
           <Button 
             variant={activeMasterTab === 'renewals' ? 'primary' : 'ghost'} 
             onClick={() => setActiveMasterTab('renewals')} 
@@ -626,7 +761,7 @@ export default function MasterPOLedgerDesk({ currentUser }) {
             <div className="flex gap-3 text-[10px] font-bold text-slate-500 mt-1">
               <span>Vendor POs: ₹{analyticsMetrics.poSpend.toLocaleString('en-IN', { maximumFractionDigits: 0 })}</span>
               <span>•</span>
-              <span className="text-indigo-600">Claims: ₹{analyticsMetrics.claimsSpend.toLocaleString('en-IN', { maximumFractionDigits: 0 })}</span>
+              <span className="text-indigo-600">Site Claims: ₹{analyticsMetrics.claimsSpend.toLocaleString('en-IN', { maximumFractionDigits: 0 })}</span>
             </div>
           </div>
           <div className="p-3 rounded-xl bg-emerald-50 text-emerald-600 shrink-0"><Landmark size={20} /></div>
@@ -664,7 +799,7 @@ export default function MasterPOLedgerDesk({ currentUser }) {
         </Card>
       </div>
 
-      {/* 🔍 SHARED SEARCH & PROJECT FILTER BAR */}
+      {/* 🔍 SHARED SEARCH & PROJECT / PM FILTER BAR */}
       <div className="flex flex-col lg:flex-row items-stretch lg:items-center justify-between gap-3 bg-slate-50 p-3 rounded-xl border border-slate-200">
         <div className="flex-1 relative">
           <Search className="absolute left-3 top-2.5 text-slate-400" size={15} />
@@ -672,29 +807,34 @@ export default function MasterPOLedgerDesk({ currentUser }) {
             type="text" 
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
-            placeholder={activeMasterTab === 'employee_claims' ? "Search Claim Number, Employee Code, Name, or Category..." : "Search PO number, vendor, or project..."} 
+            placeholder={activeMasterTab === 'employee_claims' ? "Search Claim No, Employee, Vendor, Project, or Category..." : "Search PO number, ARC ref, vendor, or project..."} 
             className="w-full bg-white border border-slate-200 rounded-lg pl-9 pr-4 py-1.5 text-xs text-slate-800 outline-none focus:border-[#2c2a57] shadow-3xs"
           />
         </div>
         
         <div className="flex flex-wrap items-center gap-2">
           
-          {canViewAll && activeMasterTab === 'ledger' && (
+          {canViewAll && activeMasterTab !== 'renewals' && (
             <div className="flex items-center space-x-1.5 bg-white border border-slate-200 rounded-lg px-2 py-1 shadow-3xs">
               <Filter size={12} className="text-slate-400" />
               <span className="text-[11px] font-bold text-slate-500 uppercase hidden sm:inline">Manager:</span>
-              <select value={selectedPMFilter} onChange={(e) => setSelectedPMFilter(e.target.value)} className="bg-transparent text-xs font-bold text-slate-700 outline-none cursor-pointer max-w-[120px] truncate">
-                {uniquePMOptions.map(pm => <option key={pm} value={pm}>{pm}</option>)}
+              <select value={selectedPMFilter} onChange={(e) => setSelectedPMFilter(e.target.value)} className="bg-transparent text-xs font-bold text-slate-700 outline-none cursor-pointer max-w-[140px] truncate">
+                {uniquePMOptions.map(pm => <option key={pm} value={pm}>{pm === 'ALL' ? 'All PMs' : pm}</option>)}
               </select>
             </div>
           )}
 
-          {/* Unified Project Code Selector */}
+          {/* Unified Project Code + Name Selector */}
           <div className="flex items-center space-x-1.5 bg-white border border-slate-200 rounded-lg px-2 py-1 shadow-3xs">
             <Filter size={12} className="text-slate-400" />
-            <span className="text-[11px] font-bold text-slate-500 uppercase hidden sm:inline">Site:</span>
-            <select value={selectedProjectFilter} onChange={(e) => setSelectedProjectFilter(e.target.value)} className="bg-transparent text-xs font-bold text-slate-700 outline-none cursor-pointer max-w-[140px] truncate">
-              {uniqueProjectFilterOptions.map(code => <option key={code} value={code}>{code}</option>)}
+            <span className="text-[11px] font-bold text-slate-500 uppercase hidden sm:inline">Project:</span>
+            <select value={selectedProjectFilter} onChange={(e) => setSelectedProjectFilter(e.target.value)} className="bg-transparent text-xs font-bold text-slate-700 outline-none cursor-pointer max-w-[180px] truncate">
+              <option value="ALL">All Projects</option>
+              {uniqueProjectFilterOptions.map(p => (
+                <option key={p.code} value={p.code}>
+                  {p.code}{p.name ? ` — ${p.name}` : ''}
+                </option>
+              ))}
             </select>
           </div>
           
@@ -717,16 +857,16 @@ export default function MasterPOLedgerDesk({ currentUser }) {
         </div>
       </div>
 
-      {/* 🎯 TAB 2: EMPLOYEE EXPENSE CLAIMS LEDGER */}
+      {/* 🎯 TAB 2: SITE EXPENSE CLAIMS LEDGER (EMPLOYEE & VENDOR) */}
       {activeMasterTab === 'employee_claims' && (
         <div className="space-y-4 animate-in fade-in duration-300">
           <Card className="overflow-hidden border-slate-200 shadow-sm bg-white">
             <div className="p-4 bg-slate-50 border-b border-slate-200 flex flex-col sm:flex-row justify-between items-start sm:items-center gap-2">
               <div>
                 <h3 className="font-black text-[#2c2a57] text-sm flex items-center gap-2">
-                  <Receipt size={16} className="text-indigo-600" /> Employee Field Expense Audit Trail
+                  <Receipt size={16} className="text-indigo-600" /> Site Employee & Vendor Expense Audit Trail
                 </h3>
-                <p className="text-xs text-slate-500 mt-0.5">Comprehensive ledger of Daily Allowances, Travel, Food claims, bank NEFT payouts, and client recovery.</p>
+                <p className="text-xs text-slate-500 mt-0.5">Comprehensive ledger of PM approvals, Accounts payouts, and client reimbursement recovery.</p>
               </div>
               <span className="text-xs font-bold text-slate-600 bg-white border border-slate-200 px-3 py-1 rounded-lg">
                 Total Claims: {filteredClaims.length}
@@ -734,15 +874,15 @@ export default function MasterPOLedgerDesk({ currentUser }) {
             </div>
 
             <div className="overflow-x-auto custom-scrollbar">
-              <table className="w-full text-left border-collapse min-w-[1050px]">
+              <table className="w-full text-left border-collapse min-w-[1120px]">
                 <thead>
                   <tr className="text-[10px] uppercase font-black tracking-wider text-slate-500 bg-slate-50 border-b border-slate-200">
                     <th className="p-3.5">Claim Details</th>
-                    <th className="p-3.5">Project Code</th>
-                    <th className="p-3.5">Employee Name</th>
+                    <th className="p-3.5">Project & PM</th>
+                    <th className="p-3.5">Employee / Vendor</th>
                     <th className="p-3.5">Category</th>
                     <th className="p-3.5 text-right">Amount Claimed</th>
-                    <th className="p-3.5">Accounts Payout (NEFT)</th>
+                    <th className="p-3.5">PM & Accounts Payout</th>
                     <th className="p-3.5">Client Billing Recovery</th>
                     <th className="p-3.5 text-center">Receipt</th>
                   </tr>
@@ -750,71 +890,118 @@ export default function MasterPOLedgerDesk({ currentUser }) {
                 <tbody className="divide-y divide-slate-100 text-xs text-slate-700">
                   {claimsLoading ? (
                     <tr>
-                      <td colSpan="8" className="p-8 text-center text-slate-400">Loading employee expense ledger...</td>
+                      <td colSpan="8" className="p-8 text-center text-slate-400">Loading site expense ledger...</td>
                     </tr>
                   ) : filteredClaims.length === 0 ? (
                     <tr>
-                      <td colSpan="8" className="p-8 text-center text-slate-400 text-sm">No employee claims found for this filter.</td>
+                      <td colSpan="8" className="p-8 text-center text-slate-400 text-sm">No site expense claims found for this filter.</td>
                     </tr>
                   ) : (
-                    filteredClaims.map((claim) => (
-                      <tr key={claim.id} className="hover:bg-slate-50/70 transition-colors">
-                        <td className="p-3.5">
-                          <span className="font-mono font-black text-[#2c2a57] block">{claim.claim_number}</span>
-                          <span className="text-[10px] text-slate-400">{claim.created_at}</span>
-                        </td>
-                        <td className="p-3.5 font-bold text-slate-900">{claim.project_code}</td>
-                        <td className="p-3.5">
-                          <span className="font-bold text-slate-800 block">{claim.emp_name}</span>
-                          <span className="text-[10px] text-slate-400 font-mono">{claim.emp_code}</span>
-                        </td>
-                        <td className="p-3.5">
-                          <span className="text-[10px] font-bold text-slate-700 bg-slate-100 px-2 py-0.5 rounded border border-slate-200">
-                            {claim.expense_category}
-                          </span>
-                        </td>
-                        <td className="p-3.5 text-right font-mono font-black text-slate-900">
-                          ₹{parseFloat(claim.total_amount).toLocaleString('en-IN', { minimumFractionDigits: 2 })}
-                        </td>
-                        <td className="p-3.5">
-                          {claim.status === "Pending Accounts" ? (
-                            <span className="text-[10px] font-bold text-amber-600 bg-amber-50 px-2 py-0.5 rounded border border-amber-200">
-                              Awaiting NEFT Payout
-                            </span>
-                          ) : (
-                            <div>
-                              <span className="font-mono text-[11px] font-bold text-slate-800 block">{claim.neft_utr}</span>
-                              <span className="text-[9px] text-slate-400">Paid: {claim.paid_date}</span>
+                    filteredClaims.map((claim) => {
+                      const isVendor = claim.expense_type === 'Vendor' || String(claim.emp_code || '').startsWith('VND-');
+                      const pName = resolveProjectName(claim.project_code, claim.project_name);
+
+                      return (
+                        <tr key={claim.id} className="hover:bg-slate-50/70 transition-colors">
+                          <td className="p-3.5">
+                            <div className="flex items-center gap-1.5">
+                              <span className="font-mono font-black text-[#2c2a57]">{claim.claim_number}</span>
+                              <span className={`text-[9px] font-black uppercase px-1.5 py-0.5 rounded flex items-center gap-0.5 ${isVendor ? 'bg-slate-800 text-white' : 'bg-indigo-100 text-indigo-700'}`}>
+                                {isVendor ? <Building2 size={9} /> : <User size={9} />}
+                                {isVendor ? 'Vendor' : 'Emp'}
+                              </span>
                             </div>
-                          )}
-                        </td>
-                        <td className="p-3.5">
-                          {!claim.is_billable_to_client ? (
-                            <span className="text-[10px] font-bold text-slate-400 bg-slate-50 px-2 py-0.5 rounded border border-slate-200">Company Cost</span>
-                          ) : claim.is_recovered ? (
-                            <span className="text-[10px] font-black text-emerald-700 bg-emerald-50 px-2 py-0.5 rounded border border-emerald-200">
-                              ✓ Recovered ({claim.recovered_date})
+                            <span className="text-[10px] text-slate-400 block mt-0.5">{claim.created_at}</span>
+                          </td>
+
+                          <td className="p-3.5">
+                            <span className="font-bold text-[#2c2a57] block">{claim.project_code}</span>
+                            {pName && <span className="text-[10px] text-slate-500 block truncate max-w-[180px]">{pName}</span>}
+                            {claim.project_manager_name && (
+                              <span className="text-[9px] font-bold text-indigo-500 uppercase block mt-0.5">PM: {claim.project_manager_name}</span>
+                            )}
+                          </td>
+
+                          <td className="p-3.5">
+                            {isVendor ? (
+                              <>
+                                <span className="font-bold text-slate-800 block">{claim.vendor_name || claim.emp_name}</span>
+                                <span className="text-[10px] text-slate-400 font-mono">Bill: {claim.vendor_invoice_no || String(claim.emp_code || '').replace('VND-', '')}</span>
+                              </>
+                            ) : (
+                              <>
+                                <span className="font-bold text-slate-800 block">{claim.emp_name}</span>
+                                <span className="text-[10px] text-slate-400 font-mono">{claim.emp_code}</span>
+                              </>
+                            )}
+                          </td>
+
+                          <td className="p-3.5">
+                            <span className="text-[10px] font-bold text-slate-700 bg-slate-100 px-2 py-0.5 rounded border border-slate-200">
+                              {claim.expense_category}
                             </span>
-                          ) : claim.client_invoice_no !== "Not Invoiced" ? (
-                            <div>
-                              <span className="text-[10px] font-bold text-indigo-700 block">Inv: {claim.client_invoice_no}</span>
-                              <span className="text-[9px] text-amber-600 font-bold">Awaiting Client Payment</span>
-                            </div>
-                          ) : (
-                            <span className="text-[10px] font-bold text-amber-600">Pending Invoicing</span>
-                          )}
-                        </td>
-                        <td className="p-3.5 text-center">
-                          <button 
-                            onClick={() => handlePreviewFile(claim.receipt_url, `Receipt: ${claim.claim_number}`)}
-                            className="p-1.5 text-slate-500 hover:text-indigo-600 bg-slate-50 hover:bg-indigo-50 rounded border border-slate-200 cursor-pointer"
-                            title="View Attached Bill Receipt"
-                          >
-                            <ExternalLink size={14} />
-                          </button>
-                        </td>
-                      </tr>
-                    ))
+                          </td>
+
+                          <td className="p-3.5 text-right font-mono font-black text-slate-900">
+                            ₹{parseFloat(claim.total_amount || 0).toLocaleString('en-IN', { minimumFractionDigits: 2 })}
+                          </td>
+
+                          <td className="p-3.5">
+                            {claim.status === "Pending PM Approval" ? (
+                              <span className="text-[10px] font-bold text-indigo-700 bg-indigo-50 px-2 py-0.5 rounded border border-indigo-200">
+                                Pending PM Approval
+                              </span>
+                            ) : claim.status === "Rejected by PM" ? (
+                              <span className="text-[10px] font-bold text-rose-700 bg-rose-50 px-2 py-0.5 rounded border border-rose-200">
+                                Rejected by PM
+                              </span>
+                            ) : claim.status === "Pending Accounts" ? (
+                              <span className="text-[10px] font-bold text-amber-600 bg-amber-50 px-2 py-0.5 rounded border border-amber-200">
+                                PM Approved • Pending Accounts
+                              </span>
+                            ) : (
+                              <div>
+                                <span className="font-mono text-[11px] font-bold text-emerald-700 block">
+                                  {claim.neft_utr === 'DISBURSED-PENDING-UTR' ? 'Disbursed (UTR Pending)' : (claim.neft_utr || 'Disbursed')}
+                                </span>
+                                <span className="text-[9px] text-slate-400">Paid: {claim.paid_date || 'Recorded'}</span>
+                              </div>
+                            )}
+                          </td>
+
+                          <td className="p-3.5">
+                            {claim.status === "Rejected by PM" ? (
+                              <span className="text-[10px] text-slate-400 italic">Cancelled</span>
+                            ) : !claim.is_billable_to_client ? (
+                              <span className="text-[10px] font-bold text-slate-400 bg-slate-50 px-2 py-0.5 rounded border border-slate-200">Company Cost</span>
+                            ) : claim.is_recovered ? (
+                              <span className="text-[10px] font-black text-emerald-700 bg-emerald-50 px-2 py-0.5 rounded border border-emerald-200">
+                                ✓ Recovered ({claim.recovered_date})
+                              </span>
+                            ) : claim.client_invoice_no && claim.client_invoice_no !== "Not Invoiced" ? (
+                              <div>
+                                <span className="text-[10px] font-bold text-indigo-700 block">Inv: {claim.client_invoice_no}</span>
+                                <span className="text-[9px] text-amber-600 font-bold">Awaiting Client Payment</span>
+                              </div>
+                            ) : (
+                              <span className="text-[10px] font-bold text-amber-600">Pending Invoicing</span>
+                            )}
+                          </td>
+
+                          <td className="p-3.5 text-center">
+                            {claim.receipt_url && (
+                              <button 
+                                onClick={() => handlePreviewFile(claim.receipt_url, `Receipt: ${claim.claim_number}`)}
+                                className="p-1.5 text-slate-500 hover:text-indigo-600 bg-slate-50 hover:bg-indigo-50 rounded border border-slate-200 cursor-pointer"
+                                title="View Attached Bill Receipt"
+                              >
+                                <ExternalLink size={14} />
+                              </button>
+                            )}
+                          </td>
+                        </tr>
+                      );
+                    })
                   )}
                 </tbody>
               </table>
@@ -924,7 +1111,9 @@ export default function MasterPOLedgerDesk({ currentUser }) {
               <div className="flex justify-between items-start border-b-[3px] border-[#2c2a57] pb-6 mb-8">
                 <div>
                   <h1 className="text-4xl font-black text-[#2c2a57] tracking-tighter">AARVI ENCON</h1>
-                  <p className="text-[10px] text-slate-500 font-bold tracking-[0.2em] uppercase mt-1">Official Purchase Order</p>
+                  <p className="text-[10px] text-slate-500 font-bold tracking-[0.2em] uppercase mt-1">
+                    {selectedPoForView.arc_number ? `ARC Call-Off Order (${selectedPoForView.arc_number})` : 'Official Purchase Order'}
+                  </p>
                 </div>
                 <div className="text-right">
                   <h2 className="text-2xl font-bold text-slate-900">{selectedPoForView.po_number}</h2>
@@ -977,7 +1166,7 @@ export default function MasterPOLedgerDesk({ currentUser }) {
         </div>
       )}
 
-      {/* 🎯 TAB 1: MASTER SPEND LEDGER (VENDOR POs) */}
+      {/* 🎯 TAB 1: MASTER SPEND LEDGER (VENDOR POs & ARC CALL-OFFS) */}
       {activeMasterTab === 'ledger' && !selectedPoForView && (
         <div className="animate-in fade-in duration-300">
           
@@ -996,11 +1185,19 @@ export default function MasterPOLedgerDesk({ currentUser }) {
                 const isDiscrepancy = po.status === 'Material Discrepancy Raised';
                 const isShortage = po.status === 'Partially Delivered';
                 const isDelivered = po.status === 'Delivered - GRN Logged';
+
                 return (
                   <Card key={po.po_number} className="p-4 space-y-4 bg-white border-slate-200">
                     <div className="flex justify-between items-start border-b border-slate-100 pb-3">
                       <div>
-                        <div className="font-mono font-black text-[#2c2a57] text-sm">{po.po_number}</div>
+                        <div className="flex items-center gap-1.5 flex-wrap">
+                          <span className="font-mono font-black text-[#2c2a57] text-sm">{po.po_number}</span>
+                          {po.arc_number && (
+                            <span className="text-[9px] font-black uppercase bg-emerald-100 text-emerald-800 border border-emerald-200 px-1.5 py-0.5 rounded flex items-center gap-0.5">
+                              <Layers size={9} /> {po.arc_number}
+                            </span>
+                          )}
+                        </div>
                         <div className="text-[10px] text-slate-400 font-mono mt-0.5">{po.ticket_number}</div>
                       </div>
                       <StatusBadge status={po.status} />
@@ -1009,7 +1206,7 @@ export default function MasterPOLedgerDesk({ currentUser }) {
                     <div className="grid grid-cols-2 gap-3 text-xs">
                       <div>
                         <span className="text-[9px] font-bold text-slate-400 uppercase block mb-0.5">Project</span>
-                        <span className="font-bold text-slate-800 line-clamp-1">{po.project_code}</span>
+                        <span className="font-bold text-slate-800 line-clamp-1">{po.project_code} — {po.project_name}</span>
                       </div>
                       <div>
                         <span className="text-[9px] font-bold text-slate-400 uppercase block mb-0.5">Vendor</span>
@@ -1028,6 +1225,21 @@ export default function MasterPOLedgerDesk({ currentUser }) {
                           <span className="text-emerald-600">Paid: ₹{paid.toLocaleString('en-IN')}</span>
                           <span className="text-rose-500">Pending: ₹{pending.toLocaleString('en-IN')}</span>
                         </div>
+                        {po.balance_due_date && pending > 1 && (
+                          <div className="mt-2 pt-1.5 border-t border-slate-200/80 flex justify-between items-center text-[10px]">
+                            <span className="font-bold text-amber-700">Balance Due: {po.balance_due_date}</span>
+                            {isPurchaseExecutive && po.status !== 'Balance Pending PM Approval' && paid > 0 && (
+                              <button
+                                type="button"
+                                disabled={sendingBalancePo === po.po_number}
+                                onClick={() => handleQuickSendBalanceToPM(po)}
+                                className="font-bold text-white bg-[#2c2a57] px-2 py-0.5 rounded text-[9px]"
+                              >
+                                Send to PM
+                              </button>
+                            )}
+                          </div>
+                        )}
                       </div>
                     </div>
                     
@@ -1039,6 +1251,7 @@ export default function MasterPOLedgerDesk({ currentUser }) {
                       {isExpanded ? <ChevronUp size={14}/> : <ChevronDown size={14}/>} 
                       {isExpanded ? "Hide Details & Documents" : "View Details & Documents"}
                     </button>
+
                     {/* EXPANDED MOBILE VIEW */}
                     {isExpanded && (
                       <div className="pt-2 space-y-4 border-t border-slate-200 animate-in fade-in">
@@ -1049,6 +1262,7 @@ export default function MasterPOLedgerDesk({ currentUser }) {
                               <p className="text-xs font-medium text-slate-800 mt-1">{rowLogs[po.po_number]?.find(l => l.action_taken.includes("Delivered") || l.action_taken.includes("ALERT"))?.remarks.split(' | ')[0]}</p>
                            </div>
                         )}
+
                         {/* 🎯 RECURRING CONTRACT SUMMARY (Mobile) */}
                         {po.is_recurring && po.status !== 'Contract Terminated & Closed' && (() => {
                           const metrics = getLeaseMetrics(po);
@@ -1108,6 +1322,7 @@ export default function MasterPOLedgerDesk({ currentUser }) {
                             </div>
                           );
                         })()}
+
                         <div className="bg-slate-50 p-3 rounded-xl border border-slate-200 space-y-2">
                            <span className="text-[10px] font-black uppercase text-slate-500 tracking-wider">Documents</span>
                            <div className="flex flex-col gap-2">
@@ -1132,6 +1347,7 @@ export default function MasterPOLedgerDesk({ currentUser }) {
                               )}
                            </div>
                         </div>
+
                         <div className="space-y-2">
                           <span className="text-[10px] font-black uppercase text-slate-500 tracking-wider flex justify-between items-center">
                             Ordered Items
@@ -1155,11 +1371,12 @@ export default function MasterPOLedgerDesk({ currentUser }) {
                             ))}
                           </div>
                         </div>
+
                         <div className="space-y-2">
                           <span className="text-[10px] font-black uppercase text-slate-500 tracking-wider">Payment History</span>
                           <div className="flex flex-col gap-2">
                             {(rowLogs[po.po_number] || [])
-                              .filter(l => l.action_taken.includes("Disbursement") || l.action_taken.includes("Payment") || l.action_taken.includes("Closure") || l.action_taken.includes("Renewed"))
+                              .filter(l => l.action_taken.includes("Disbursement") || l.action_taken.includes("Payment") || l.action_taken.includes("Closure") || l.action_taken.includes("Renewed") || l.action_taken.includes("Balance"))
                               .map((log, idx) => (
                                 <div key={idx} className={`p-2.5 border rounded-lg text-[10px] shadow-3xs ${log.action_taken.includes("Closure") ? "bg-rose-50 border-rose-200" : log.action_taken.includes("Renewed") ? "bg-indigo-50 border-indigo-200" : "bg-white border-slate-200"}`}>
                                   <p className={`font-bold ${log.action_taken.includes("Closure") ? "text-rose-900" : log.action_taken.includes("Renewed") ? "text-indigo-900" : "text-slate-800"}`}>{log.remarks.split(' | ')[0]}</p>
@@ -1191,7 +1408,7 @@ export default function MasterPOLedgerDesk({ currentUser }) {
                     <th className="p-4 w-44">Order Info</th>
                     <th className="p-4 w-48">Project</th>
                     <th className="p-4 w-52">Vendor</th>
-                    <th className="p-4 w-56">Financials</th>
+                    <th className="p-4 w-56">Financials & Clause</th>
                     <th className="p-4 w-[380px]">Documents</th>
                   </tr>
                 </thead>
@@ -1224,11 +1441,13 @@ export default function MasterPOLedgerDesk({ currentUser }) {
                         l.action_taken.includes("Partial Delivery") || 
                         l.action_taken.includes("CRITICAL ALERT")
                       );
+
                       // Financial Progress Math
                       const total = po.grand_total || 0;
                       const paid = po.disbursed_amount || 0;
                       const pending = Math.max(0, total - paid);
                       const progressPct = total > 0 ? Math.min(100, Math.round((paid / total) * 100)) : 0;
+
                       return (
                         <React.Fragment key={po.po_number}>
                           <tr className={`transition-colors ${isExpanded ? 'bg-indigo-50/10' : 'hover:bg-slate-50/60'}`}>
@@ -1243,9 +1462,14 @@ export default function MasterPOLedgerDesk({ currentUser }) {
                             {/* Order Info */}
                             <td className="p-4 space-y-1 align-top">
                               <div className={`font-mono font-black text-sm ${isDiscrepancy ? 'text-rose-700' : 'text-[#2c2a57]'}`}>{po.po_number}</div>
+                              {po.arc_number && (
+                                <span className="inline-flex items-center gap-1 text-[9px] font-black uppercase bg-emerald-100 text-emerald-800 border border-emerald-200 px-1.5 py-0.5 rounded">
+                                  <Layers size={10} /> {po.arc_number}
+                                </span>
+                              )}
                               <div className="text-[10px] text-slate-400 font-mono mt-0.5">{po.ticket_number}</div>
                               <div className="flex items-center space-x-1.5 text-[10px] text-slate-500 font-mono mt-1.5">
-                                <Calendar size={10} className="text-[#0b9c54]" /> <span>{po.generated_at.split(' ')[0]}</span>
+                                <Calendar size={10} className="text-[#0b9c54]" /> <span>{(po.generated_at || '').split(' ')[0]}</span>
                               </div>
                             </td>
                             
@@ -1264,13 +1488,14 @@ export default function MasterPOLedgerDesk({ currentUser }) {
                                 {po.status}
                               </div>
                             </td>
+
                             {/* Vendor */}
                             <td className="p-4 space-y-0.5 leading-tight align-top">
                               <div className="font-extrabold text-slate-800 uppercase line-clamp-2 pr-2" title={po.vendor_name}>{po.vendor_name}</div>
                               <div className="text-[9px] font-mono text-slate-400 mt-1 truncate max-w-[150px]">{po.vendor_email}</div>
                             </td>
                             
-                            {/* Financials with Mini-Tracker */}
+                            {/* Financials with Mini-Tracker & Milestone Info */}
                             <td className="p-4 align-top pr-6">
                                <div className="flex justify-between items-center text-xs mb-1">
                                   <span className="font-black text-slate-900">₹{total.toLocaleString('en-IN')}</span>
@@ -1283,6 +1508,25 @@ export default function MasterPOLedgerDesk({ currentUser }) {
                                   <span className="text-emerald-600">Paid: ₹{paid.toLocaleString('en-IN')}</span>
                                   <span className="text-rose-500">Pending: ₹{pending.toLocaleString('en-IN')}</span>
                                </div>
+                               <div className="text-[9px] font-semibold text-slate-500 mt-1.5 truncate max-w-[190px]" title={po.payment_terms}>
+                                 {po.payment_terms}
+                               </div>
+                               {po.balance_due_date && pending > 1 && (
+                                 <div className="mt-1.5 flex items-center justify-between gap-1 bg-amber-50 border border-amber-200 px-2 py-1 rounded">
+                                   <span className="text-[9px] font-black text-amber-800">Due: {po.balance_due_date}</span>
+                                   {isPurchaseExecutive && po.status !== 'Balance Pending PM Approval' && paid > 0 && (
+                                     <button
+                                       type="button"
+                                       disabled={sendingBalancePo === po.po_number}
+                                       onClick={() => handleQuickSendBalanceToPM(po)}
+                                       className="text-[9px] font-bold bg-[#2c2a57] hover:bg-slate-800 text-white px-1.5 py-0.5 rounded flex items-center gap-0.5 cursor-pointer"
+                                       title="Send pending balance & payment history to Project Manager"
+                                     >
+                                       <Send size={8} /> PM Gate
+                                     </button>
+                                   )}
+                                 </div>
+                               )}
                             </td>
                             
                             {/* Documents (Vault & Uploaders) */}
@@ -1317,11 +1561,12 @@ export default function MasterPOLedgerDesk({ currentUser }) {
                                     </div>
                                   </div>
                                 )}
+
                                 {/* 2. Proforma Invoice (PI) */}
                                 {isEditingPI && isPurchaseExecutive ? (
                                   <div className="border border-amber-300 bg-white p-2.5 rounded-xl shadow-md space-y-2 z-10">
                                     <div className="flex justify-between items-center mb-1">
-                                      <span className="text-[9px] font-black uppercase text-amber-600">Upload Proforma (PI)</span>
+                                      <span className="text-[9px] font-black uppercase text-amber-600">Upload Proforma / ARC Inv</span>
                                       <button onClick={() => toggleEditInvoice(po.po_number)} className="text-slate-400 hover:text-rose-500 cursor-pointer"><X size={12} /></button>
                                     </div>
                                     <div className="flex gap-2">
@@ -1334,28 +1579,29 @@ export default function MasterPOLedgerDesk({ currentUser }) {
                                     <div className="flex items-center justify-between mt-1 pt-2 border-t border-slate-100">
                                       <label className="cursor-pointer text-[9px] font-bold text-amber-700 bg-amber-50 px-2 py-1 rounded hover:bg-amber-100 flex items-center">
                                         <input type="file" accept=".pdf,.png,.jpg" onChange={(e) => handleFileChange(po.po_number, e)} className="hidden" />
-                                        <UploadCloud size={10} className="mr-1"/> Attach PI
+                                        <UploadCloud size={10} className="mr-1"/> Attach Inv
                                       </label>
                                       <button onClick={() => handleSaveInvoiceDetails(po.po_number)} className="bg-amber-500 hover:bg-amber-600 text-white font-bold text-[9px] px-4 py-1.5 rounded cursor-pointer">Submit</button>
                                     </div>
                                   </div>
                                 ) : (
                                   <div className="flex justify-between items-center bg-white border border-slate-200 px-2.5 py-1.5 rounded-lg shadow-3xs group">
-                                    <span className="text-[10px] font-bold text-slate-600 flex items-center gap-1.5"><FileText size={12} className="text-amber-500"/> Proforma Invoice</span>
+                                    <span className="text-[10px] font-bold text-slate-600 flex items-center gap-1.5"><FileText size={12} className="text-amber-500"/> Proforma / ARC Inv</span>
                                     {po.proforma_invoice_url ? (
                                       <div className="flex items-center gap-1.5">
-                                        <button type="button" onClick={() => handlePreviewFile(po.proforma_invoice_url, `Proforma Invoice: ${po.invoice_no || po.po_number}`)} className="text-[10px] font-black text-amber-600 hover:underline px-2 py-0.5 bg-amber-50 rounded cursor-pointer">View PI</button>
+                                        <button type="button" onClick={() => handlePreviewFile(po.proforma_invoice_url, `Invoice: ${po.invoice_no || po.po_number}`)} className="text-[10px] font-black text-amber-600 hover:underline px-2 py-0.5 bg-amber-50 rounded cursor-pointer">View PI</button>
                                         {isPurchaseExecutive && (
                                           <button type="button" onClick={() => handleDeleteInvoiceFile(po.po_number)} className="text-slate-300 hover:text-rose-500 p-0.5 opacity-0 group-hover:opacity-100 transition-opacity cursor-pointer"><Trash2 size={12}/></button>
                                         )}
                                       </div>
                                     ) : (
                                       isPurchaseExecutive ? (
-                                        <button type="button" onClick={() => toggleEditInvoice(po.po_number)} className="text-[9px] font-bold text-slate-400 hover:text-amber-600 border border-dashed border-slate-300 rounded px-1.5 py-0.5 bg-slate-50 cursor-pointer">+ Add PI</button>
+                                        <button type="button" onClick={() => toggleEditInvoice(po.po_number)} className="text-[9px] font-bold text-slate-400 hover:text-amber-600 border border-dashed border-slate-300 rounded px-1.5 py-0.5 bg-slate-50 cursor-pointer">+ Add Inv</button>
                                       ) : <span className="text-[9px] text-slate-400 italic">Not Uploaded</span>
                                     )}
                                   </div>
                                 )}
+
                                 {/* 3. Final Tax Invoice */}
                                 {isEditingTax && isPurchaseExecutive ? (
                                   <div className="border border-emerald-300 bg-white p-2.5 rounded-xl shadow-md space-y-2 z-10">
@@ -1393,6 +1639,7 @@ export default function MasterPOLedgerDesk({ currentUser }) {
                               </div>
                             </td>
                           </tr>
+
                           {/* 🎯 EXPANDED SPLIT-PANE ROW (Desktop) */}
                           {isExpanded && (
                             <tr className="bg-slate-50/80 border-b-2 border-slate-200">
@@ -1421,6 +1668,7 @@ export default function MasterPOLedgerDesk({ currentUser }) {
                                     </div>
                                   </div>
                                 )}
+
                                 {/* 🎯 RECURRING CONTRACT: LIVE FINANCIAL SUMMARY & BILLING CONTROLS */}
                                 {po.is_recurring && po.status !== 'Contract Terminated & Closed' && (() => {
                                   const metrics = getLeaseMetrics(po);
@@ -1490,6 +1738,7 @@ export default function MasterPOLedgerDesk({ currentUser }) {
                                     </div>
                                   );
                                 })()}
+
                                 {/* 50/50 Split Grid: Items & Payments */}
                                 <div className="grid grid-cols-1 lg:grid-cols-2 gap-8">
                                   
@@ -1522,6 +1771,7 @@ export default function MasterPOLedgerDesk({ currentUser }) {
                                       ))}
                                     </div>
                                   </div>
+
                                   {/* Right Pane: Payment History */}
                                   <div className="space-y-3">
                                     <div className="flex justify-between items-end border-b border-slate-200 pb-2">
@@ -1530,7 +1780,7 @@ export default function MasterPOLedgerDesk({ currentUser }) {
                                     </div>
                                     <div className="flex flex-col gap-2">
                                       {(rowLogs[po.po_number] || [])
-                                        .filter(l => l.action_taken.includes("Disbursement") || l.action_taken.includes("Payment") || l.action_taken.includes("Closure") || l.action_taken.includes("Renewed") || l.action_taken.includes("Billing Trigger Date"))
+                                        .filter(l => l.action_taken.includes("Disbursement") || l.action_taken.includes("Payment") || l.action_taken.includes("Closure") || l.action_taken.includes("Renewed") || l.action_taken.includes("Billing Trigger Date") || l.action_taken.includes("Balance"))
                                         .map((log, idx) => {
                                           const logText = log.remarks.split(' | Proof')[0];
                                           const isFinal = logText.toLowerCase().includes("final") || logText.toLowerCase().includes("100%") || logText.toLowerCase().includes("closure");
@@ -1558,7 +1808,7 @@ export default function MasterPOLedgerDesk({ currentUser }) {
                                             </div>
                                           );
                                       })}
-                                      {(rowLogs[po.po_number] || []).filter(l => l.action_taken.includes("Disbursement") || l.action_taken.includes("Payment") || l.action_taken.includes("Closure")).length === 0 && (
+                                      {(rowLogs[po.po_number] || []).filter(l => l.action_taken.includes("Disbursement") || l.action_taken.includes("Payment") || l.action_taken.includes("Closure") || l.action_taken.includes("Balance")).length === 0 && (
                                          <div className="p-4 border-2 border-dashed border-slate-200 rounded-xl flex items-center justify-center text-slate-400 text-[11px] font-bold">
                                             No payments have been recorded yet.
                                          </div>
