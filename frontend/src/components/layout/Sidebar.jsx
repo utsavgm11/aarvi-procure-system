@@ -21,7 +21,12 @@ export default function Sidebar({ isMobileOpen, setIsMobileOpen, userSession, se
     pending_approvals: 0,
     pending_vetting: 0,
     pending_disbursements: 0,
-    coordinator_queries: 0
+    pending_employee_claims: 0,
+    coordinator_queries: 0,
+    pending_invoice_generation: 0,
+    pending_client_recovery: 0,
+    accounts_total: 0,
+    invoice_recovery_total: 0
   });
 
   // 🎯 LIGHTWEIGHT SIDEBAR COUNTS FETCH
@@ -31,7 +36,12 @@ export default function Sidebar({ isMobileOpen, setIsMobileOpen, userSession, se
       const res = await axios.get(`${API_BASE_URL}/sidebar-counts`, {
         params: { user_id: userSession.id, role: userSession.role }
       });
-      setCounts(res.data);
+      const data = res.data || {};
+      setCounts({
+        ...data,
+        accounts_total: (data.pending_disbursements || 0) + (data.pending_employee_claims || 0),
+        invoice_recovery_total: (data.pending_invoice_generation || 0) + (data.pending_client_recovery || 0)
+      });
     } catch (err) {
       // Gracefully silent on failure to avoid disrupting UI
       console.debug("Sidebar counts sync idle");
@@ -75,6 +85,7 @@ export default function Sidebar({ isMobileOpen, setIsMobileOpen, userSession, se
           { name: 'Sourcing Hub', path: '/sourcing-hub', icon: ShoppingCart, badgeKey: 'pending_sourcing', badgeColor: 'bg-indigo-600 text-white' },
           { name: 'PO Distribution', path: '/pos', icon: FileCheck, badgeKey: 'pending_signature', badgeColor: 'bg-[#2c2a57] text-white' },
           { name: 'Master PO Ledger', path: '/po-ledger', icon: FileSpreadsheet, badgeKey: 'po_ledger_alerts', badgeColor: 'bg-rose-600 text-white' },
+          { name: 'Invoice & Recovery Desk', path: '/invoice-recovery', icon: Receipt, badgeKey: 'invoice_recovery_total', badgeColor: 'bg-amber-500 text-white' },
           { name: 'Vendor Directory', path: '/vendors', icon: Building2 }, 
           { name: 'IT Control Center', path: '/admin', icon: ShieldCheck }
         ];
@@ -84,22 +95,24 @@ export default function Sidebar({ isMobileOpen, setIsMobileOpen, userSession, se
           { name: 'Technical Vetting', path: '/vetting', icon: ShieldAlert, badgeKey: 'pending_vetting', badgeColor: 'bg-indigo-600 text-white' },
           { name: 'Direct Procurement', path: '/direct-request', icon: Zap },
           { name: 'Master PO Ledger', path: '/po-ledger', icon: FileCheck, badgeKey: 'po_ledger_alerts', badgeColor: 'bg-rose-600 text-white' },
+          { name: 'Invoice & Recovery Desk', path: '/invoice-recovery', icon: Receipt, badgeKey: 'invoice_recovery_total', badgeColor: 'bg-amber-500 text-white' },
         ];
       
-      // 🎯 Accounts / Finance Team includes the new Invoice Desk
+      // 🎯 Accounts / Finance Team includes Accounts Desk + Invoice & Recovery Desk + Master PO Ledger
       case 'Accounts Executive':
       case 'Accounts':
       case 'Finance Manager':
         return [
-          { name: 'Accounts Desk', path: '/accounts-desk', icon: Landmark, badgeKey: 'pending_disbursements', badgeColor: 'bg-[#0b9c54] text-white' },
-          { name: 'Invoice & Recovery Desk', path: '/invoice-recovery', icon: Receipt }, 
+          { name: 'Accounts Desk', path: '/accounts-desk', icon: Landmark, badgeKey: 'accounts_total', badgeColor: 'bg-[#0b9c54] text-white' },
+          { name: 'Invoice & Recovery Desk', path: '/invoice-recovery', icon: Receipt, badgeKey: 'invoice_recovery_total', badgeColor: 'bg-amber-500 text-white' }, 
           { name: 'Master PO Ledger', path: '/po-ledger', icon: FileSpreadsheet, badgeKey: 'po_ledger_alerts', badgeColor: 'bg-rose-600 text-white' },
         ];
 
       // 🎯 Dedicated Invoice Team Role
       case 'Invoice Team':
         return [
-          { name: 'Invoice & Recovery Desk', path: '/invoice-recovery', icon: Receipt },
+          { name: 'Invoice & Recovery Desk', path: '/invoice-recovery', icon: Receipt, badgeKey: 'invoice_recovery_total', badgeColor: 'bg-amber-500 text-white' },
+          { name: 'Master PO Ledger', path: '/po-ledger', icon: FileSpreadsheet },
         ];
 
       case 'IT Manager':
@@ -111,16 +124,17 @@ export default function Sidebar({ isMobileOpen, setIsMobileOpen, userSession, se
       case 'Director':
         return [
           { name: 'Corporate Approvals', path: '/corporate-approvals', icon: CheckSquare, badgeKey: 'pending_approvals', badgeColor: 'bg-amber-500 text-white' },
-          { name: 'Invoice & Recovery Desk', path: '/invoice-recovery', icon: Receipt },
+          { name: 'Invoice & Recovery Desk', path: '/invoice-recovery', icon: Receipt, badgeKey: 'invoice_recovery_total', badgeColor: 'bg-amber-500 text-white' },
           { name: 'Master PO Ledger', path: '/po-ledger', icon: FileCheck, badgeKey: 'po_ledger_alerts', badgeColor: 'bg-rose-600 text-white' },
         ];
       
       case 'Admin':
         return [
           { name: 'IT Control Center', path: '/admin', icon: ShieldCheck },
-          { name: 'Invoice & Recovery Desk', path: '/invoice-recovery', icon: Receipt },
+          { name: 'Invoice & Recovery Desk', path: '/invoice-recovery', icon: Receipt, badgeKey: 'invoice_recovery_total', badgeColor: 'bg-amber-500 text-white' },
           { name: 'Direct Procurement', path: '/direct-procurement', icon: Zap }
         ];  
+
       default:
         return [
           { name: 'Dashboard', path: '/dashboard', icon: LayoutDashboard }
@@ -206,6 +220,7 @@ export default function Sidebar({ isMobileOpen, setIsMobileOpen, userSession, se
             onClick={() => {
               localStorage.removeItem('aarvi_session');
               sessionStorage.removeItem('aarvi_session');
+              window.history.replaceState(null, '', '/');
               setUserSession(null);
             }}
             className="w-full flex items-center justify-center space-x-2 px-3 py-2.5 text-slate-500 hover:text-rose-600 bg-white border border-slate-200 hover:border-rose-200 hover:bg-rose-50/50 rounded-lg text-sm font-semibold transition-all shadow-xs duration-150"

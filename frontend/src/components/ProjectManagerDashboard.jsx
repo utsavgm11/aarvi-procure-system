@@ -3,14 +3,19 @@ import React, { useState, useEffect, useCallback } from 'react';
 import axios from 'axios';
 import { 
   CheckSquare, ShieldCheck, ThumbsUp, Inbox, Archive, Clock, 
-  Award, MessageSquare, AlertTriangle, FileText, ExternalLink, CheckCircle2, X 
+  Award, MessageSquare, AlertTriangle, FileText, ExternalLink, CheckCircle2, X,
+  Receipt, Building2, User, XCircle
 } from 'lucide-react';
 import { Card, Input, Button, StatusBadge } from './ui/SharedUI';
 
 const API_BASE_URL = "https://aarvi-procure-system.onrender.com/api";
 
 export default function ProjectManagerDashboard({ currentUser }) {
-  const [activeTab, setActiveTab] = useState('queue');
+  const storedSession = localStorage.getItem('aarvi_session') || sessionStorage.getItem('aarvi_session');
+  const sessionUser = storedSession ? JSON.parse(storedSession) : {};
+  const activeUser = currentUser || sessionUser;
+
+  const [activeTab, setActiveTab] = useState('queue'); // 'queue', 'expenses', 'history'
   const [tickets, setTickets] = useState([]);
   const [historyTickets, setHistoryTickets] = useState([]);
   const [selectedTicket, setSelectedTicket] = useState(null);
@@ -22,8 +27,14 @@ export default function ProjectManagerDashboard({ currentUser }) {
   const [poDetails, setPoDetails] = useState(null);
   const [previewDoc, setPreviewDoc] = useState(null);
 
-  // 🎯 NEW: Self-Learning Material Types State
+  // 🎯 Self-Learning Material Types State
   const [dynamicMaterialTypes, setDynamicMaterialTypes] = useState(['Consumable', 'Asset']);
+
+  // 🎯 NEW: Pending Site Expenses (Employee & Vendor) for PM Approval Gate
+  const [pendingExpenses, setPendingExpenses] = useState([]);
+  const [expenseRemarks, setExpenseRemarks] = useState({});
+  const [expenseBillableOverrides, setExpenseBillableOverrides] = useState({});
+  const [expenseActionLoading, setExpenseActionLoading] = useState(null);
 
   // Interactive States
   const [selectedBids, setSelectedBids] = useState({});
@@ -31,7 +42,8 @@ export default function ProjectManagerDashboard({ currentUser }) {
   const [loading, setLoading] = useState(false);
   const [alert, setAlert] = useState(null);
 
-  const currentUserId = currentUser?.id || 5;
+  const currentUserId = activeUser?.id || 5;
+  const currentUserName = activeUser?.name || "Project Manager";
 
   const fetchPMQueue = useCallback(async () => {
     setLoading(true);
@@ -40,7 +52,6 @@ export default function ProjectManagerDashboard({ currentUser }) {
       // Filter out 'Pending PM Vetting' because that is handled in the /vetting tab now
       const commercialTickets = res.data.filter(t => t.status !== 'Pending PM Vetting');
       setTickets(commercialTickets);
-
       // Fetch dynamic dropdown options
       const typeRes = await axios.get(`${API_BASE_URL}/system/material-types`);
       if (typeRes.data && typeRes.data.length > 0) {
@@ -48,6 +59,21 @@ export default function ProjectManagerDashboard({ currentUser }) {
       }
     } catch (err) { console.error("Error loading PM queue", err); } 
     finally { setLoading(false); }
+  }, [currentUserId]);
+
+  const fetchPendingSiteExpenses = useCallback(async () => {
+    try {
+      const res = await axios.get(`${API_BASE_URL}/expenses/pending-pm/${currentUserId}`);
+      const list = Array.isArray(res.data) ? res.data : [];
+      setPendingExpenses(list);
+      const initialBillable = {};
+      list.forEach(exp => {
+        initialBillable[exp.id] = !!exp.is_billable_to_client;
+      });
+      setExpenseBillableOverrides(initialBillable);
+    } catch (err) {
+      console.error("Error loading pending site expenses for PM", err);
+    }
   }, [currentUserId]);
 
   const fetchPMHistory = useCallback(async () => {
@@ -61,13 +87,17 @@ export default function ProjectManagerDashboard({ currentUser }) {
 
   useEffect(() => {
     let isMounted = true;
-    if (activeTab === 'queue') {
-      setTimeout(() => { if (isMounted) fetchPMQueue(); }, 0);
-    } else if (activeTab === 'history') {
-      setTimeout(() => { if (isMounted) fetchPMHistory(); }, 0);
-    }
+    setTimeout(() => {
+      if (!isMounted) return;
+      fetchPendingSiteExpenses();
+      if (activeTab === 'queue') {
+        fetchPMQueue();
+      } else if (activeTab === 'history') {
+        fetchPMHistory();
+      }
+    }, 0);
     return () => { isMounted = false; };
-  }, [activeTab, fetchPMQueue, fetchPMHistory]);
+  }, [activeTab, fetchPMQueue, fetchPMHistory, fetchPendingSiteExpenses]);
 
   const openTicket = async (ticket) => {
     setSelectedTicket(ticket);
@@ -75,7 +105,6 @@ export default function ProjectManagerDashboard({ currentUser }) {
     setRemarks('');
     setAlert(null);
     setPoDetails(null);
-
     try {
       const itemsRes = await axios.get(`${API_BASE_URL}/requisitions/${ticket.ticket_number}/items`);
       setItems(itemsRes.data.map(item => ({ 
@@ -86,10 +115,8 @@ export default function ProjectManagerDashboard({ currentUser }) {
       
       const quotesRes = await axios.get(`${API_BASE_URL}/requisitions/${ticket.ticket_number}/quotations`);
       setVendorQuotes(quotesRes.data);
-
       const histRes = await axios.get(`${API_BASE_URL}/requisitions/${ticket.ticket_number}/history`);
       setHistoryLogs(histRes.data);
-
       if (ticket.status === 'PI Pending PM Approval') {
         const poRes = await axios.get(`${API_BASE_URL}/requisitions/${ticket.ticket_number}/po`);
         setPoDetails(poRes.data);
@@ -127,16 +154,14 @@ export default function ProjectManagerDashboard({ currentUser }) {
       setAlert({ type: 'error', message: "Operational remarks are mandatory before raising technical deviations." });
       return;
     }
-
     if (actionType === "Approve" && Object.keys(selectedBids).length !== items.length) {
       setAlert({ type: 'error', message: "You must explicitly select exactly 1 winning vendor option for every line item." });
       return;
     }
-
     setLoading(true);
     try {
       await axios.post(`${API_BASE_URL}/requisitions/${selectedTicket.ticket_number}/action`, {
-        user_name: currentUser?.name || "Project Manager",
+        user_name: currentUserName,
         action: actionType,
         remarks: remarks || "Authorized under PM site budget allowances.",
         selected_bids: actionType === "Approve" ? selectedBids : null,
@@ -162,10 +187,9 @@ export default function ProjectManagerDashboard({ currentUser }) {
     setLoading(true);
     try {
       await axios.put(`${API_BASE_URL}/requisitions/${selectedTicket.ticket_number}/approve-pi`, {
-        user_name: currentUser?.name || "Project Manager",
+        user_name: currentUserName,
         remarks: remarks || "Proforma Invoice verified and cleared by PM. Dispatched to Accounts Desk for disbursement."
       });
-
       setAlert({
         type: 'success',
         message: "Proforma Invoice cleared! Order routed to Accounts Desk for payment processing."
@@ -179,8 +203,45 @@ export default function ProjectManagerDashboard({ currentUser }) {
     }
   };
 
+  // 🎯 NEW: PM APPROVE / REJECT SITE EXPENSE HANDLER
+  const handleSiteExpenseDecision = async (expense, decision) => {
+    const pmNote = (expenseRemarks[expense.id] || '').trim();
+    if (decision === 'Reject' && !pmNote) {
+      setAlert({ type: 'error', message: `Please provide a reason before rejecting ${expense.claim_number}.` });
+      return;
+    }
+
+    setExpenseActionLoading(expense.id);
+    setAlert(null);
+    try {
+      await axios.put(`${API_BASE_URL}/expenses/${expense.id}/pm-action`, {
+        action: decision, // 'Approve' or 'Reject'
+        pm_id: currentUserId,
+        pm_name: currentUserName,
+        pm_remarks: pmNote || (decision === 'Approve' ? 'Approved by Project Manager' : 'Rejected by Project Manager'),
+        is_billable_to_client: expenseBillableOverrides[expense.id] ?? expense.is_billable_to_client
+      });
+
+      setAlert({
+        type: 'success',
+        message: decision === 'Approve'
+          ? `Expense ${expense.claim_number} approved and forwarded to Accounts Desk for payout.`
+          : `Expense ${expense.claim_number} rejected.`
+      });
+
+      fetchPendingSiteExpenses();
+    } catch (err) {
+      setAlert({
+        type: 'error',
+        message: err.response?.data?.detail || `Failed to ${decision.toLowerCase()} site expense.`
+      });
+    } finally {
+      setExpenseActionLoading(null);
+    }
+  };
+
   return (
-    <div className="space-y-6 relative">
+    <div className="space-y-6 relative pb-10 sm:px-2 md:px-4 lg:px-0">
       
       <datalist id="dynamic-material-types">
         {dynamicMaterialTypes.map((type, idx) => <option key={idx} value={type} />)}
@@ -225,14 +286,20 @@ export default function ProjectManagerDashboard({ currentUser }) {
       {/* HEADER SECTION */}
       <div className="flex flex-col md:flex-row justify-between items-start md:items-center border-b border-slate-200 pb-5 gap-4">
         <div>
-          <h1 className="text-2xl font-extrabold text-[#2c2a57] tracking-tight">PM Commercial Clearance</h1>
-          <p className="text-sm text-slate-500 font-medium">Evaluate supplier matrices, verify Proforma Invoices, and authorize budgets</p>
+          <h1 className="text-xl md:text-2xl font-extrabold text-[#2c2a57] tracking-tight">PM Commercial Clearance</h1>
+          <p className="text-xs md:text-sm text-slate-500 font-medium">Evaluate supplier matrices, verify Proforma Invoices, and approve site employee/vendor expenses</p>
         </div>
         <div className="flex flex-wrap gap-1.5 bg-slate-100 p-1 rounded-xl border border-slate-200 w-full md:w-auto">
-          <Button variant={activeTab === 'queue' ? 'primary' : 'ghost'} onClick={() => { setActiveTab('queue'); setSelectedTicket(null); }} className="text-xs py-1.5 flex-1 md:flex-none flex items-center justify-center gap-1.5">
+          <Button variant={activeTab === 'queue' ? 'primary' : 'ghost'} onClick={() => { setActiveTab('queue'); setSelectedTicket(null); }} className="text-xs py-1.5 flex-1 md:flex-none flex items-center justify-center gap-1.5 whitespace-nowrap">
             <Inbox size={14} /> <span>Approval Queue ({tickets.length})</span>
           </Button>
-          <Button variant={activeTab === 'history' ? 'primary' : 'ghost'} onClick={() => { setActiveTab('history'); setSelectedTicket(null); }} className="text-xs py-1.5 flex-1 md:flex-none flex items-center justify-center gap-1.5">
+          <Button variant={activeTab === 'expenses' ? 'primary' : 'ghost'} onClick={() => { setActiveTab('expenses'); setSelectedTicket(null); }} className="text-xs py-1.5 flex-1 md:flex-none flex items-center justify-center gap-1.5 whitespace-nowrap">
+            <Receipt size={14} /> 
+            <span>
+              Site Expenses {pendingExpenses.length > 0 && <span className="ml-1 bg-amber-500 text-white px-1.5 py-0.5 rounded-full text-[9px]">{pendingExpenses.length}</span>}
+            </span>
+          </Button>
+          <Button variant={activeTab === 'history' ? 'primary' : 'ghost'} onClick={() => { setActiveTab('history'); setSelectedTicket(null); }} className="text-xs py-1.5 flex-1 md:flex-none flex items-center justify-center gap-1.5 whitespace-nowrap">
             <Archive size={14} /> <span>PM Authorization Ledger</span>
           </Button>
         </div>
@@ -240,10 +307,11 @@ export default function ProjectManagerDashboard({ currentUser }) {
 
       {alert && (
         <div className={`p-4 rounded-xl flex items-center space-x-3 border ${alert.type === 'success' ? 'bg-emerald-50 border-emerald-200 text-emerald-800' : 'bg-rose-50 border-rose-200 text-rose-800'}`}>
-          <CheckSquare size={18} className="flex-shrink-0" /> <span className="font-semibold text-sm">{alert.message}</span>
+          <CheckSquare size={18} className="flex-shrink-0" /> <span className="font-semibold text-xs md:text-sm">{alert.message}</span>
         </div>
       )}
 
+      {/* VIEW 1: COMMERCIAL / PI APPROVAL QUEUE */}
       {activeTab === 'queue' && (
         <div className="grid grid-cols-1 xl:grid-cols-12 gap-6 max-w-[1500px]">
           
@@ -284,7 +352,7 @@ export default function ProjectManagerDashboard({ currentUser }) {
                 </Card>
 
                 {/* ======================================================== */}
-                {/* 🎯 MODE A: PROFORMA INVOICE (PI) PM APPROVAL CARD        */}
+                {/* 🎯 MODE A: PROFORMA INVOICE (PI) PM APPROVAL CARD         */}
                 {/* ======================================================== */}
                 {selectedTicket.status === 'PI Pending PM Approval' ? (
                   <Card className="p-6 space-y-6 bg-white border-slate-200 shadow-sm">
@@ -319,9 +387,9 @@ export default function ProjectManagerDashboard({ currentUser }) {
                       </div>
                     </div>
 
-                    <div className="p-4 bg-indigo-50/40 border border-indigo-200 rounded-xl flex items-center justify-between">
+                    <div className="p-4 bg-indigo-50/40 border border-indigo-200 rounded-xl flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                       <div className="flex items-center space-x-3">
-                        <FileText size={24} className="text-indigo-600" />
+                        <FileText size={24} className="text-indigo-600 shrink-0" />
                         <div>
                           <p className="text-xs font-bold text-[#2c2a57]">Vendor Proforma Invoice Document</p>
                           <p className="text-[10px] text-slate-500 font-mono">
@@ -332,7 +400,7 @@ export default function ProjectManagerDashboard({ currentUser }) {
                       {poDetails?.proforma_invoice_url ? (
                         <button 
                           onClick={() => handlePreviewFile(poDetails.proforma_invoice_url, `Proforma Invoice #${poDetails.invoice_no}`)}
-                          className="flex items-center space-x-1.5 px-4 py-2 bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-xs rounded-lg transition-colors shadow-xs cursor-pointer"
+                          className="flex items-center justify-center space-x-1.5 px-4 py-2 bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-xs rounded-lg transition-colors shadow-xs cursor-pointer"
                         >
                           <span>Preview PI PDF</span>
                           <ExternalLink size={14} />
@@ -352,7 +420,7 @@ export default function ProjectManagerDashboard({ currentUser }) {
                         placeholder="e.g. Cleared for 50% advance payment as per PO terms..." 
                       />
                       
-                      <div className="flex justify-end gap-3">
+                      <div className="flex flex-col sm:flex-row justify-end gap-3">
                         <Button variant="danger" onClick={() => handleCommercialAuthorization("Raise Query")} disabled={loading} className="text-xs py-2">
                           <span>Reject & Flag Query</span>
                         </Button>
@@ -363,14 +431,13 @@ export default function ProjectManagerDashboard({ currentUser }) {
                     </div>
                   </Card>
                 ) : (
-
                   /* ======================================================== */
-                  /* 🎯 MODE B: EXISTING BIDDING SELECTION MATRIX            */
+                  /* 🎯 MODE B: EXISTING BIDDING SELECTION MATRIX              */
                   /* ======================================================== */
                   <Card>
-                    <div className="p-4 bg-slate-50/50 border-b border-slate-200 text-xs font-bold text-[#2c2a57] uppercase tracking-wider flex justify-between items-center">
+                    <div className="p-4 bg-slate-50/50 border-b border-slate-200 text-xs font-bold text-[#2c2a57] uppercase tracking-wider flex flex-col sm:flex-row justify-between sm:items-center gap-2">
                       <span>Line Material Quantities & Quotation Framework</span>
-                      <span className="text-[10px] text-indigo-600 bg-indigo-50 border border-indigo-200 px-2 py-0.5 rounded font-bold animate-pulse">Click card option below to choose winner</span>
+                      <span className="text-[10px] text-indigo-600 bg-indigo-50 border border-indigo-200 px-2 py-0.5 rounded font-bold animate-pulse w-max">Click card option below to choose winner</span>
                     </div>
                     
                     <div className="p-4 space-y-6 divide-y divide-slate-100">
@@ -497,7 +564,150 @@ export default function ProjectManagerDashboard({ currentUser }) {
         </div>
       )}
 
-      {/* VIEW 2: PM HISTORY LEDGER */}
+      {/* 🎯 VIEW 2: SITE EXPENSES APPROVAL GATE (EMPLOYEE & VENDOR) */}
+      {activeTab === 'expenses' && (
+        <div className="space-y-6 animate-in fade-in duration-300">
+          <div className="bg-indigo-50/70 border border-indigo-200 p-4 rounded-xl flex flex-col sm:flex-row justify-between items-start sm:items-center gap-2">
+            <div>
+              <h2 className="font-black text-[#2c2a57] flex items-center gap-2 text-sm md:text-base">
+                <Receipt size={18} className="text-indigo-600" /> Site Employee & Vendor Expenses Pending PM Approval
+              </h2>
+              <p className="text-xs text-slate-600 mt-0.5">
+                Verify site bills, confirm client-billable status, and approve to release items to the Accounts Desk for disbursement.
+              </p>
+            </div>
+            <span className="text-xs font-bold text-indigo-900 bg-indigo-200/60 px-3 py-1 rounded-lg shrink-0">
+              {pendingExpenses.length} Pending
+            </span>
+          </div>
+
+          {pendingExpenses.length === 0 ? (
+            <Card className="p-12 text-center text-slate-400 border-dashed border-2 bg-white text-sm">
+              No site employee or vendor expense claims awaiting your approval.
+            </Card>
+          ) : (
+            <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-5">
+              {pendingExpenses.map(exp => {
+                const isVendor = exp.expense_type === 'Vendor' || (exp.emp_code && String(exp.emp_code).startsWith('VND-'));
+                const isBillable = expenseBillableOverrides[exp.id] ?? exp.is_billable_to_client;
+
+                return (
+                  <Card key={exp.id} className="p-0 overflow-hidden border-slate-200 shadow-sm flex flex-col justify-between bg-white">
+                    <div>
+                      <div className={`p-3 border-b flex justify-between items-center ${isVendor ? 'bg-slate-900 text-white border-slate-800' : 'bg-slate-50 text-[#2c2a57] border-slate-100'}`}>
+                        <div className="flex items-center gap-2">
+                          <span className="font-mono font-black text-xs">{exp.claim_number}</span>
+                          <span className={`text-[9px] font-black uppercase px-2 py-0.5 rounded flex items-center gap-1 ${isVendor ? 'bg-emerald-500 text-white' : 'bg-indigo-100 text-indigo-700'}`}>
+                            {isVendor ? <Building2 size={10} /> : <User size={10} />}
+                            {isVendor ? 'Vendor' : 'Employee'}
+                          </span>
+                        </div>
+                        <span className={`text-[9px] font-bold uppercase px-2 py-0.5 rounded ${isVendor ? 'bg-white/10 text-slate-200' : 'bg-white border border-slate-200 text-slate-600'}`}>
+                          {exp.expense_category}
+                        </span>
+                      </div>
+
+                      <div className="p-4 space-y-3 text-xs">
+                        <div>
+                          <span className="text-[9px] font-bold uppercase text-slate-400 block">Project</span>
+                          <p className="font-black text-[#2c2a57] text-sm">
+                            {exp.project_code} {exp.project_name ? `— ${exp.project_name}` : ''}
+                          </p>
+                        </div>
+
+                        {isVendor ? (
+                          <div className="bg-slate-50 p-2.5 rounded-lg border border-slate-200 space-y-1">
+                            <p className="font-bold text-slate-800">Vendor: {exp.vendor_name || exp.emp_name}</p>
+                            <p className="font-mono text-[11px] text-slate-500">
+                              Bill / Inv No: {exp.vendor_invoice_no || String(exp.emp_code || '').replace('VND-', '') || 'N/A'}
+                            </p>
+                          </div>
+                        ) : (
+                          <div className="bg-slate-50 p-2.5 rounded-lg border border-slate-200">
+                            <p className="font-bold text-slate-800">Employee: {exp.emp_name} ({exp.emp_code})</p>
+                          </div>
+                        )}
+
+                        <div className="bg-indigo-50/40 p-3 rounded-lg border border-indigo-100 flex justify-between items-center">
+                          <div>
+                            <span className="text-[9px] font-bold uppercase text-slate-400 block">Claimed Amount</span>
+                            <span className="font-mono font-black text-slate-900 text-base">
+                              ₹{Number(exp.total_amount || 0).toLocaleString('en-IN', { minimumFractionDigits: 2 })}
+                            </span>
+                          </div>
+                          {exp.receipt_url && (
+                            <button
+                              type="button"
+                              onClick={() => handlePreviewFile(exp.receipt_url, `Receipt — ${exp.claim_number}`)}
+                              className="text-[10px] font-bold text-indigo-700 bg-white hover:bg-indigo-50 border border-indigo-200 px-2.5 py-1.5 rounded-lg flex items-center gap-1 shadow-3xs"
+                            >
+                              <ExternalLink size={12} /> View Receipt
+                            </button>
+                          )}
+                        </div>
+
+                        {exp.remarks && (
+                          <p className="text-[11px] text-slate-600 italic bg-slate-50 p-2 rounded border border-slate-100">
+                            "{exp.remarks}"
+                          </p>
+                        )}
+
+                        {/* PM Client Billability Toggle */}
+                        <label className="flex items-center justify-between bg-amber-50/60 border border-amber-200 px-3 py-2 rounded-lg cursor-pointer">
+                          <div>
+                            <span className="text-[10px] font-black uppercase text-amber-800 block">Client Billable (Reimbursable)?</span>
+                            <span className="text-[10px] font-semibold text-slate-600">
+                              {isBillable ? 'Yes — Track in Invoice & Recovery' : 'No — Internal Company Cost'}
+                            </span>
+                          </div>
+                          <input
+                            type="checkbox"
+                            checked={isBillable}
+                            onChange={(e) => setExpenseBillableOverrides(prev => ({ ...prev, [exp.id]: e.target.checked }))}
+                            className="h-4 w-4 accent-[#0b9c54] cursor-pointer"
+                          />
+                        </label>
+
+                        <p className="text-[10px] text-slate-400 font-mono">Raised on: {exp.created_at}</p>
+                      </div>
+                    </div>
+
+                    <div className="p-4 bg-slate-50 border-t border-slate-100 space-y-2.5">
+                      <input
+                        type="text"
+                        placeholder="PM approval note or rejection reason..."
+                        value={expenseRemarks[exp.id] || ''}
+                        onChange={(e) => setExpenseRemarks(prev => ({ ...prev, [exp.id]: e.target.value }))}
+                        className="w-full text-xs px-3 py-2 border border-slate-200 rounded-lg bg-white outline-none focus:border-[#2c2a57]"
+                      />
+                      <div className="grid grid-cols-2 gap-2">
+                        <Button
+                          variant="danger"
+                          disabled={expenseActionLoading === exp.id}
+                          onClick={() => handleSiteExpenseDecision(exp, 'Reject')}
+                          className="text-xs py-2 flex items-center justify-center gap-1"
+                        >
+                          <XCircle size={13} /> Reject
+                        </Button>
+                        <Button
+                          variant="success"
+                          disabled={expenseActionLoading === exp.id}
+                          onClick={() => handleSiteExpenseDecision(exp, 'Approve')}
+                          className="text-xs py-2 bg-[#0b9c54] hover:bg-emerald-600 flex items-center justify-center gap-1"
+                        >
+                          <CheckCircle2 size={13} /> Approve
+                        </Button>
+                      </div>
+                    </div>
+                  </Card>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* VIEW 3: PM HISTORY LEDGER */}
       {activeTab === 'history' && (
         <Card className="p-5 max-w-5xl">
           <div className="flex items-center space-x-2 mb-6">

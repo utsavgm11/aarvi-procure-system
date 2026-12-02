@@ -26,10 +26,11 @@ const getRoleHomePath = (role) => {
     case 'Accounts':           return '/accounts-desk'; 
     case 'Accounts Executive': return '/accounts-desk'; 
     case 'Finance Manager':    return '/accounts-desk'; 
+    case 'Invoice Team':       return '/invoice-recovery';
     case 'IT Manager':         return '/direct-procurement';
     case 'Director':           return '/corporate-approvals'; // Routes to the Unified Dashboard
     case 'Admin':              return '/admin';
-    default:                   return '/dashboard'; 
+    default:                   return '/field-workspace'; 
   }
 };
 
@@ -99,20 +100,34 @@ function AppRoutes({ userSession, setUserSession }) {
           </RoleRoute>
         } />
 
-        {/* 🎯 INVOICE & CLIENT RECOVERY DESK */}
+        {/* 🎯 INVOICE & CLIENT RECOVERY DESK (Shared Visibility; Scoped in Component & API) */}
         <Route path="invoice-recovery" element={
-          <InvoiceRecoveryDashboard currentUser={userSession} />
+          <RoleRoute 
+            allowedRoles={[
+              'Invoice Team', 
+              'Accounts', 
+              'Accounts Executive', 
+              'Finance Manager', 
+              'Purchase Executive', 
+              'Project Manager', 
+              'Director', 
+              'Admin'
+            ]} 
+            userRole={currentRole}
+          >
+            <InvoiceRecoveryDashboard currentUser={userSession} />
+          </RoleRoute>
         } />
 
         {/* ⚡ FAST-TRACK ROUTES */}
         <Route path="direct-procurement" element={
-          <RoleRoute allowedRoles={['Project Manager', 'IT Manager', 'Director']} userRole={currentRole}>
+          <RoleRoute allowedRoles={['Project Manager', 'IT Manager', 'Director', 'Admin']} userRole={currentRole}>
             <ManagerRequestPortal currentUser={userSession} />
           </RoleRoute>
         } />
         
         <Route path="direct-request" element={
-          <RoleRoute allowedRoles={['Project Manager', 'IT Manager', 'Director']} userRole={currentRole}>
+          <RoleRoute allowedRoles={['Project Manager', 'IT Manager', 'Director', 'Admin']} userRole={currentRole}>
             <ManagerRequestPortal currentUser={userSession} />
           </RoleRoute>
         } />
@@ -123,6 +138,7 @@ function AppRoutes({ userSession, setUserSession }) {
             <SiteManagerDashboard currentUser={userSession} />
           </RoleRoute>
         } />
+
         <Route path="pos" element={
           <RoleRoute allowedRoles={['Purchase Executive', 'Project Manager', 'Director']} userRole={currentRole}>
             <PODistributionDashboard currentUser={userSession} />
@@ -132,18 +148,27 @@ function AppRoutes({ userSession, setUserSession }) {
         <Route path="po-ledger" element={
           <MasterPOLedgerDesk currentUser={userSession} />
         } />
+
         <Route path="vendors" element={
           <RoleRoute allowedRoles={['Purchase Executive', 'Project Manager', 'Director', 'Admin']} userRole={currentRole}>
             <VendorMasterDesk />
           </RoleRoute>
         } />
+
         <Route path="admin" element={
-          <RoleRoute allowedRoles={['Admin']} userRole={currentRole}>
+          <RoleRoute allowedRoles={['Admin', 'Purchase Executive']} userRole={currentRole}>
             <ITAdminDashboard />
           </RoleRoute>
         } />
-        <Route path="inbox" element={<div className="text-center py-20 text-slate-500 font-medium mt-10">Manager Inbox Grid Gateway Coming Soon...</div>} />
-        <Route path="dashboard" element={<div className="text-center py-20 text-slate-500 font-medium mt-10">Management Control Dashboard Coming Soon...</div>} />
+
+        {/* 🔔 NOTIFICATION LINK ALIASES & FALLBACK REDIRECTS (No Dead "Coming Soon" Landing) */}
+        <Route path="dashboard/handshake" element={<Navigate to="/field-workspace" replace />} />
+        <Route path="dashboard/vetting" element={<Navigate to={currentRole === 'Project Manager' ? '/vetting' : '/vetting-gateway'} replace />} />
+        <Route path="dashboard/sourcing" element={<Navigate to="/sourcing-hub" replace />} />
+        <Route path="dashboard/management" element={<Navigate to={getRoleHomePath(currentRole)} replace />} />
+        <Route path="inbox" element={<Navigate to={getRoleHomePath(currentRole)} replace />} />
+        <Route path="dashboard" element={<Navigate to={getRoleHomePath(currentRole)} replace />} />
+        <Route path="*" element={<Navigate to={getRoleHomePath(currentRole)} replace />} />
         
       </Route>
     </Routes>
@@ -158,7 +183,15 @@ export default function App() {
   });
 
   if (!userSession) {
-    return <Login onLoginSuccess={(profile) => setUserSession(profile)} />;
+    return (
+      <Login 
+        onLoginSuccess={(profile) => {
+          // Ensure user lands directly on their active role workspace upon login
+          window.history.replaceState(null, '', getRoleHomePath(profile.role));
+          setUserSession(profile);
+        }} 
+      />
+    );
   }
 
   return (

@@ -5,28 +5,34 @@ import {
   Landmark, Search, Calendar, FileText, UploadCloud, CheckCircle2, 
   Clock, ExternalLink, Paperclip, ShieldCheck, ArrowRight, X, Building2,
   Filter, CheckSquare, Download, Wallet, AlertCircle, Printer, ChevronDown, ChevronUp,
-  DollarSign, Calculator, AlertOctagon, Repeat, Receipt, Send
+  DollarSign, Calculator, AlertOctagon, Repeat, Receipt, Send, User
 } from 'lucide-react';
 import { Card, Button, StatusBadge, Input } from './ui/SharedUI';
 // Assets for System PO Rendering
 import aarviLogo from '../assets/logo.png';
 import Letterhead from '../assets/letter_head.jpg';
+
 const API_BASE_URL = "https://aarvi-procure-system.onrender.com/api";
 
 export default function AccountsDesk({ currentUser }) {
   const [orders, setOrders] = useState([]);
   const [loading, setLoading] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
+  const [projectFilter, setProjectFilter] = useState('ALL');
+  const [pmFilter, setPmFilter] = useState('ALL');
+  const [registeredProjects, setRegisteredProjects] = useState([]);
   const [activeTab, setActiveTab] = useState('pending'); // 'pending', 'history', or 'employee_claims'
   const [selectedPo, setSelectedPo] = useState(null);
   
   // Payment Ledger Expansion State
   const [expandedRows, setExpandedRows] = useState({});
   const [rowLogs, setRowLogs] = useState({});
+
   // Modals State
   const [previewDoc, setPreviewDoc] = useState(null); 
   const [selectedSystemPo, setSelectedSystemPo] = useState(null); 
   const [poItems, setPoItems] = useState([]);
+
   // Form States
   const [utrNo, setUtrNo] = useState('');
   const [paymentDate, setPaymentDate] = useState('');
@@ -37,7 +43,7 @@ export default function AccountsDesk({ currentUser }) {
   const [submitting, setSubmitting] = useState(false);
   const [alert, setAlert] = useState(null);
 
-  // 🎯 NEW: Employee Expense Claims States for Accounts Payout
+  // 🎯 PM-Approved Site Expense Claims (Employee & Vendor) for Accounts Payout
   const [pendingClaims, setPendingClaims] = useState([]);
   const [claimUtrForms, setClaimUtrForms] = useState({});
   const [claimSubmitting, setClaimSubmitting] = useState(false);
@@ -59,7 +65,16 @@ export default function AccountsDesk({ currentUser }) {
       const res = await axios.get(`${API_BASE_URL}/expenses/pending-accounts`);
       setPendingClaims(res.data);
     } catch (err) {
-      console.error("Error fetching employee claims in Accounts Desk", err);
+      console.error("Error fetching site claims in Accounts Desk", err);
+    }
+  }, []);
+
+  const fetchProjectsDirectory = useCallback(async () => {
+    try {
+      const res = await axios.get(`${API_BASE_URL}/projects`);
+      if (Array.isArray(res.data)) setRegisteredProjects(res.data);
+    } catch (err) {
+      console.error("Error loading project directory", err);
     }
   }, []);
 
@@ -69,10 +84,18 @@ export default function AccountsDesk({ currentUser }) {
       if (isMounted) {
         fetchAccountsOrders();
         fetchPendingClaims();
+        fetchProjectsDirectory();
       }
     }, 0);
     return () => { isMounted = false; clearTimeout(timer); };
-  }, [fetchAccountsOrders, fetchPendingClaims]);
+  }, [fetchAccountsOrders, fetchPendingClaims, fetchProjectsDirectory]);
+
+  // Helper to resolve Project Name even if older expense rows only stored project_code
+  const resolveProjectName = useCallback((code, existingName) => {
+    if (existingName && existingName.trim()) return existingName;
+    const found = registeredProjects.find(p => p.project_code === code);
+    return found ? found.project_name : '';
+  }, [registeredProjects]);
 
   const toggleExpandRow = async (poNumber, ticketNumber) => {
     const isCurrentlyExpanded = !!expandedRows[poNumber];
@@ -182,11 +205,9 @@ export default function AccountsDesk({ currentUser }) {
     setAlert(null);
   };
 
+  // 🎯 UPDATED: UTR IS NOW OPTIONAL / TEMPORARY SO ACCOUNTS CAN MARK AS DISBURSED SMOOTHLY
   const handleDisbursementSubmit = async () => {
-    if (!utrNo.trim()) {
-      setAlert({ type: 'error', message: "Bank UTR / Transaction Reference No. is mandatory." });
-      return;
-    }
+    const finalUtr = utrNo.trim() || 'DISBURSED-PENDING-UTR';
     
     const bankTransfer = parseFloat(disbursedAmount) || 0;
     const taxDeducted = parseFloat(tdsAmount) || 0;
@@ -204,7 +225,7 @@ export default function AccountsDesk({ currentUser }) {
     
     setSubmitting(true);
     const formData = new FormData();
-    formData.append('utr_no', utrNo);
+    formData.append('utr_no', finalUtr);
     formData.append('payment_date', paymentDate);
     formData.append('payment_remark', paymentRemark);
     formData.append('disbursed_amount', bankTransfer); 
@@ -218,7 +239,7 @@ export default function AccountsDesk({ currentUser }) {
       await axios.put(`${API_BASE_URL}/purchase-orders/${selectedPo.po_number}/disbursement`, formData, {
         headers: { 'Content-Type': 'multipart/form-data' }
       });
-      setAlert({ type: 'success', message: `Payment UTR ${utrNo} recorded successfully!` });
+      setAlert({ type: 'success', message: `Disbursement recorded (${finalUtr})!` });
       setTimeout(() => {
         const fullPaymentCleared = totalCleared >= (selectedPo.remaining_balance || selectedPo.grand_total);
         setSelectedPo(null);
@@ -233,17 +254,20 @@ export default function AccountsDesk({ currentUser }) {
     }
   };
 
-  // 🎯 NEW: DISBURSE EMPLOYEE CLAIM VIA NEFT HANDLER
+  // 🎯 UPDATED: DISBURSE EMPLOYEE OR VENDOR CLAIM (UTR OPTIONAL / TEMPORARY)
   const handleDisburseClaim = async (claimId, claimNo) => {
-    const utr = claimUtrForms[claimId];
-    if (!utr || !utr.trim()) {
-      alert("Please enter the NEFT UTR number before executing disbursement.");
-      return;
-    }
+    const rawUtr = claimUtrForms[claimId];
+    const finalUtr = rawUtr && rawUtr.trim() ? rawUtr.trim() : 'DISBURSED-PENDING-UTR';
+
     setClaimSubmitting(true);
     try {
-      await axios.put(`${API_BASE_URL}/expenses/${claimId}/pay`, { neft_utr: utr.trim() });
-      setAlert({ type: 'success', message: `Claim ${claimNo} marked as Paid via NEFT: ${utr.trim()}` });
+      await axios.put(`${API_BASE_URL}/expenses/${claimId}/pay`, { neft_utr: finalUtr });
+      setAlert({ 
+        type: 'success', 
+        message: rawUtr && rawUtr.trim()
+          ? `Claim ${claimNo} marked as Disbursed via UTR: ${finalUtr}`
+          : `Claim ${claimNo} marked as Disbursed (UTR Pending)`
+      });
       setClaimUtrForms(prev => {
         const next = { ...prev };
         delete next[claimId];
@@ -251,42 +275,84 @@ export default function AccountsDesk({ currentUser }) {
       });
       fetchPendingClaims();
     } catch (err) {
-      setAlert({ type: 'error', message: "Failed to record NEFT payout: " + (err.response?.data?.detail || "System Error") });
+      setAlert({ type: 'error', message: "Failed to record payout: " + (err.response?.data?.detail || "System Error") });
     } finally {
       setClaimSubmitting(false);
     }
   };
 
+  // Build unique Project & PM filter lists dynamically
+  const projectOptions = useMemo(() => {
+    const map = new Map();
+    registeredProjects.forEach(p => {
+      if (p.project_code) map.set(p.project_code, p.project_name || '');
+    });
+    orders.forEach(o => {
+      if (o.project_code && !map.has(o.project_code)) map.set(o.project_code, o.project_name || '');
+    });
+    pendingClaims.forEach(c => {
+      if (c.project_code && !map.has(c.project_code)) map.set(c.project_code, c.project_name || '');
+    });
+    return Array.from(map.entries()).map(([code, name]) => ({ code, name }));
+  }, [registeredProjects, orders, pendingClaims]);
+
+  const pmOptions = useMemo(() => {
+    const set = new Set();
+    orders.forEach(o => {
+      if (o.project_manager) set.add(o.project_manager);
+    });
+    pendingClaims.forEach(c => {
+      if (c.project_manager_name) set.add(c.project_manager_name);
+    });
+    return Array.from(set);
+  }, [orders, pendingClaims]);
+
   const filteredOrders = useMemo(() => {
     return orders.filter(po => {
+      const q = searchQuery.toLowerCase();
       const matchesSearch = 
-        po.po_number.toLowerCase().includes(searchQuery.toLowerCase()) ||
-        po.ticket_number.toLowerCase().includes(searchQuery.toLowerCase()) ||
-        po.vendor_name.toLowerCase().includes(searchQuery.toLowerCase()) ||
-        po.project_name.toLowerCase().includes(searchQuery.toLowerCase());
+        (po.po_number || '').toLowerCase().includes(q) ||
+        (po.ticket_number || '').toLowerCase().includes(q) ||
+        (po.vendor_name || '').toLowerCase().includes(q) ||
+        (po.project_code || '').toLowerCase().includes(q) ||
+        (po.project_name || '').toLowerCase().includes(q);
       
+      const matchesProject = projectFilter === 'ALL' || po.project_code === projectFilter;
+      const matchesPm = pmFilter === 'ALL' || (po.project_manager || '') === pmFilter;
+
       const matchesTab = activeTab === 'pending' 
         ? (po.status === 'PI Approved - Sent to Accounts' || po.status === 'Partially Disbursed')
         : (po.status === 'Dispatched' || po.status === 'Partially Delivered' || po.status === 'Material Discrepancy Raised' || po.status === 'Delivered - GRN Logged');
-      return matchesSearch && matchesTab;
+
+      return matchesSearch && matchesProject && matchesPm && matchesTab;
     });
-  }, [orders, searchQuery, activeTab]);
+  }, [orders, searchQuery, projectFilter, pmFilter, activeTab]);
 
   const filteredClaims = useMemo(() => {
-    return pendingClaims.filter(c => 
-      c.claim_number.toLowerCase().includes(searchQuery.toLowerCase()) ||
-      c.emp_name.toLowerCase().includes(searchQuery.toLowerCase()) ||
-      c.emp_code.toLowerCase().includes(searchQuery.toLowerCase()) ||
-      c.project_code.toLowerCase().includes(searchQuery.toLowerCase())
-    );
-  }, [pendingClaims, searchQuery]);
+    return pendingClaims.filter(c => {
+      const q = searchQuery.toLowerCase();
+      const resolvedName = resolveProjectName(c.project_code, c.project_name);
+      const matchesSearch =
+        (c.claim_number || '').toLowerCase().includes(q) ||
+        (c.emp_name || '').toLowerCase().includes(q) ||
+        (c.emp_code || '').toLowerCase().includes(q) ||
+        (c.vendor_name || '').toLowerCase().includes(q) ||
+        (c.project_code || '').toLowerCase().includes(q) ||
+        resolvedName.toLowerCase().includes(q);
+
+      const matchesProject = projectFilter === 'ALL' || c.project_code === projectFilter;
+      const matchesPm = pmFilter === 'ALL' || (c.project_manager_name || '') === pmFilter;
+
+      return matchesSearch && matchesProject && matchesPm;
+    });
+  }, [pendingClaims, searchQuery, projectFilter, pmFilter, resolveProjectName]);
 
   const pendingCount = useMemo(() => orders.filter(o => o.status === 'PI Approved - Sent to Accounts' || o.status === 'Partially Disbursed').length, [orders]);
   const completedCount = useMemo(() => orders.filter(o => o.status === 'Dispatched' || o.status === 'Partially Delivered' || o.status === 'Material Discrepancy Raised' || o.status === 'Delivered - GRN Logged').length, [orders]);
   const claimsCount = useMemo(() => pendingClaims.length, [pendingClaims]);
 
   return (
-    <div className="space-y-6 relative pb-10 sm:px-2 md:px-4 lg:px-0">
+    <div className="space-y-6 relative pb-10 px-1 sm:px-2 md:px-4 lg:px-0">
       
       {/* 1. SMOOTH INLINE DOCUMENT PREVIEW MODAL */}
       {previewDoc && (
@@ -327,7 +393,7 @@ export default function AccountsDesk({ currentUser }) {
       {/* 2. LIVE SYSTEM PO VIEWER MODAL */}
       {selectedSystemPo && (
         <div 
-          className="fixed inset-0 z-[100] bg-slate-900/80 backdrop-blur-sm flex items-center justify-center p-4 sm:p-6 animate-in fade-in duration-200"
+          className="fixed inset-0 z-[100] bg-slate-900/80 backdrop-blur-sm flex items-center justify-center p-2 sm:p-6 animate-in fade-in duration-200"
           onClick={() => setSelectedSystemPo(null)} 
         >
           <div 
@@ -337,7 +403,7 @@ export default function AccountsDesk({ currentUser }) {
             <div className="bg-[#2c2a57] p-4 text-white flex justify-between items-center shrink-0 z-10 print:hidden">
               <div className="flex items-center gap-2">
                 <FileText size={18} className="text-indigo-300" />
-                <h3 className="font-extrabold text-sm uppercase tracking-wider">System Generated Purchase Order</h3>
+                <h3 className="font-extrabold text-xs sm:text-sm uppercase tracking-wider">System Generated Purchase Order</h3>
               </div>
               <div className="flex items-center gap-3">
                 <Button variant="ghost" onClick={() => window.print()} className="text-xs bg-white/10 hover:bg-white/20 text-white border-0 py-1.5 px-3">
@@ -348,14 +414,14 @@ export default function AccountsDesk({ currentUser }) {
                 </button>
               </div>
             </div>
-            <div className="flex-1 overflow-y-auto p-4 sm:p-8 custom-scrollbar">
-              <div className="bg-white p-8 md:p-12 mx-auto border border-slate-200 shadow-sm max-w-4xl text-sm text-slate-800 font-sans print:shadow-none print:border-none print:p-0">
+            <div className="flex-1 overflow-y-auto p-3 sm:p-8 custom-scrollbar">
+              <div className="bg-white p-5 sm:p-8 md:p-12 mx-auto border border-slate-200 shadow-sm max-w-4xl text-sm text-slate-800 font-sans print:shadow-none print:border-none print:p-0">
                 
                 <div className="w-full text-xs text-slate-700 font-sans relative avoid-break">
                   <div className="w-full bg-white relative z-10 mb-1">
                     <img src={Letterhead} alt="Aarvi Letterhead" className="w-full h-auto object-contain select-none" onError={(e) => e.target.style.display='none'} />
                   </div>
-                  <div className="mt-2 flex justify-between items-baseline border-t border-slate-400 pt-1 font-mono text-[11px] relative z-10">
+                  <div className="mt-2 flex flex-wrap justify-between items-baseline border-t border-slate-400 pt-1 font-mono text-[11px] relative z-10 gap-2">
                     <span className="font-black text-slate-900">Ref: AEL/{selectedSystemPo.vendor_name?.substring(0,6).toUpperCase()}-PO/{selectedSystemPo.po_number?.split('-')[2]}</span>
                     <span className="font-bold text-slate-800">Date: {selectedSystemPo.generated_at}</span>
                   </div>
@@ -363,43 +429,48 @@ export default function AccountsDesk({ currentUser }) {
                     Purchase Order
                   </h1>
                 </div>
-                <div className="grid grid-cols-2 gap-12 my-8">
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-6 sm:gap-12 my-6 sm:my-8">
                   <div>
                     <h3 className="text-[10px] font-black uppercase text-indigo-500 tracking-wider mb-1">To Vendor</h3>
                     <p className="font-extrabold text-slate-900 text-sm uppercase">M/s. {selectedSystemPo.vendor_name}</p>
                     <p className="text-slate-600 text-xs mt-1">{selectedSystemPo.vendor_address || "Address Not Available"}</p>
                     <p className="text-slate-600 text-xs mt-1 font-mono">Contact: {selectedSystemPo.vendor_contact || "N/A"}</p>
                   </div>
-                  <div className="text-right">
+                  <div className="sm:text-right">
                     <h3 className="text-[10px] font-black uppercase text-[#0b9c54] tracking-wider mb-1">Project Destination</h3>
                     <p className="font-extrabold text-slate-900 text-sm">{selectedSystemPo.project_name}</p>
                     <p className="text-slate-600 text-xs mt-1 font-mono">Project Code: {selectedSystemPo.project_code}</p>
                   </div>
                 </div>
-                <table className="w-full text-left mb-6 border-collapse border border-slate-400">
-                  <thead>
-                    <tr className="bg-slate-50 text-slate-700 text-[10px] uppercase tracking-wider border-b border-slate-400">
-                      <th className="py-2.5 px-3 border-r border-slate-400 text-center w-12">Sr.</th>
-                      <th className="py-2.5 px-3 border-r border-slate-400">Description & Specifications</th>
-                      <th className="py-2.5 px-3 border-r border-slate-400 text-center w-20">Qty</th>
-                      <th className="py-2.5 px-3 text-right w-32">Total Price (₹)</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {poItems.map((item, i) => (
-                      <tr key={i} className="text-xs border-b border-slate-300">
-                        <td className="py-3 px-3 border-r border-slate-400 text-center text-slate-600 font-mono">{i + 1}</td>
-                        <td className="py-3 px-3 border-r border-slate-400 font-bold text-slate-800">{item.product_description} {item.make_brand && `(${item.make_brand})`}</td>
-                        <td className="py-3 px-3 border-r border-slate-400 text-center font-mono font-bold">{item.quantity || 1}</td>
-                        <td className="py-3 px-3 text-right font-mono font-black text-slate-900">{(item.base_total_value || item.total_amount || 0).toLocaleString('en-IN', {minimumFractionDigits: 2})}</td>
+
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left mb-6 border-collapse border border-slate-400 min-w-[500px]">
+                    <thead>
+                      <tr className="bg-slate-50 text-slate-700 text-[10px] uppercase tracking-wider border-b border-slate-400">
+                        <th className="py-2.5 px-3 border-r border-slate-400 text-center w-12">Sr.</th>
+                        <th className="py-2.5 px-3 border-r border-slate-400">Description & Specifications</th>
+                        <th className="py-2.5 px-3 border-r border-slate-400 text-center w-20">Qty</th>
+                        <th className="py-2.5 px-3 text-right w-32">Total Price (₹)</th>
                       </tr>
-                    ))}
-                    <tr className="font-black bg-slate-100 border-t-2 border-slate-400 text-black">
-                      <td colSpan="3" className="py-2.5 px-3 border-r border-slate-400 text-right uppercase text-[10px]">Net Amount Payable (Incl. GST)</td>
-                      <td className="py-2.5 px-3 text-right font-mono text-sm">{selectedSystemPo.grand_total.toLocaleString('en-IN', {minimumFractionDigits: 2})}</td>
-                    </tr>
-                  </tbody>
-                </table>
+                    </thead>
+                    <tbody>
+                      {poItems.map((item, i) => (
+                        <tr key={i} className="text-xs border-b border-slate-300">
+                          <td className="py-3 px-3 border-r border-slate-400 text-center text-slate-600 font-mono">{i + 1}</td>
+                          <td className="py-3 px-3 border-r border-slate-400 font-bold text-slate-800">{item.product_description} {item.make_brand && `(${item.make_brand})`}</td>
+                          <td className="py-3 px-3 border-r border-slate-400 text-center font-mono font-bold">{item.quantity || 1}</td>
+                          <td className="py-3 px-3 text-right font-mono font-black text-slate-900">{(item.base_total_value || item.total_amount || 0).toLocaleString('en-IN', {minimumFractionDigits: 2})}</td>
+                        </tr>
+                      ))}
+                      <tr className="font-black bg-slate-100 border-t-2 border-slate-400 text-black">
+                        <td colSpan="3" className="py-2.5 px-3 border-r border-slate-400 text-right uppercase text-[10px]">Net Amount Payable (Incl. GST)</td>
+                        <td className="py-2.5 px-3 text-right font-mono text-sm">{selectedSystemPo.grand_total.toLocaleString('en-IN', {minimumFractionDigits: 2})}</td>
+                      </tr>
+                    </tbody>
+                  </table>
+                </div>
+
                 <div className="text-xs space-y-2 mt-8 text-slate-700">
                   <p><strong className="text-slate-900 uppercase">Payment Terms:</strong> {selectedSystemPo.payment_terms || "100% Payable on Delivery"}</p>
                   <p><strong className="text-slate-900 uppercase">Billing Status:</strong> Proforma Invoice Generated</p>
@@ -411,38 +482,38 @@ export default function AccountsDesk({ currentUser }) {
       )}
 
       {/* HEADER SECTION WITH 3 TABS */}
-      <div className="flex flex-col md:flex-row justify-between items-start md:items-center border-b border-slate-200 pb-5 gap-4">
+      <div className="flex flex-col lg:flex-row justify-between items-start lg:items-center border-b border-slate-200 pb-5 gap-4">
         <div>
           <h1 className="text-xl md:text-2xl font-extrabold text-[#2c2a57] tracking-tight">Accounts & Disbursement Desk</h1>
-          <p className="text-xs md:text-sm text-slate-500 font-medium mt-1">Verify Proforma Invoices, execute PO transfers, and clear employee expense claims.</p>
+          <p className="text-xs md:text-sm text-slate-500 font-medium mt-1">Verify Proforma Invoices, execute PO transfers, and disburse PM-approved site expenses.</p>
         </div>
         
-        <div className="flex flex-wrap gap-2 bg-slate-100 p-1.5 rounded-xl border border-slate-200 w-full md:w-auto">
-          <Button 
-            variant={activeTab === 'pending' ? 'primary' : 'ghost'} 
-            onClick={() => setActiveTab('pending')} 
-            className="text-[11px] md:text-xs py-2 px-3 flex-1 md:flex-none whitespace-nowrap"
-          >
-            <Wallet size={14} className="mr-1.5 inline" /> <span>Pending PO Payments ({pendingCount})</span>
-          </Button>
-
-          {/* 🎯 NEW: Employee Expense Claims Tab */}
-          <Button 
-            variant={activeTab === 'employee_claims' ? 'primary' : 'ghost'} 
-            onClick={() => setActiveTab('employee_claims')} 
-            className="text-[11px] md:text-xs py-2 px-3 flex-1 md:flex-none whitespace-nowrap"
-          >
-            <Receipt size={14} className="mr-1.5 inline" /> 
-            <span>Employee Claims {claimsCount > 0 && <span className="ml-1 bg-amber-500 text-white px-1.5 py-0.5 rounded-full text-[9px]">{claimsCount}</span>}</span>
-          </Button>
-
-          <Button 
-            variant={activeTab === 'history' ? 'primary' : 'ghost'} 
-            onClick={() => setActiveTab('history')} 
-            className="text-[11px] md:text-xs py-2 px-3 flex-1 md:flex-none whitespace-nowrap"
-          >
-            <CheckSquare size={14} className="mr-1.5 inline" /> <span>Cleared Ledger ({completedCount})</span>
-          </Button>
+        <div className="w-full lg:w-auto overflow-x-auto pb-1 lg:pb-0">
+          <div className="flex gap-1.5 bg-slate-100 p-1.5 rounded-xl border border-slate-200 w-max min-w-full">
+            <Button 
+              variant={activeTab === 'pending' ? 'primary' : 'ghost'} 
+              onClick={() => setActiveTab('pending')} 
+              className="text-[11px] md:text-xs py-2 px-3 flex-1 whitespace-nowrap"
+            >
+              <Wallet size={14} className="mr-1.5 inline" /> <span>Pending PO Payments ({pendingCount})</span>
+            </Button>
+            {/* 🎯 PM-Approved Site Claims (Employee & Vendor) */}
+            <Button 
+              variant={activeTab === 'employee_claims' ? 'primary' : 'ghost'} 
+              onClick={() => setActiveTab('employee_claims')} 
+              className="text-[11px] md:text-xs py-2 px-3 flex-1 whitespace-nowrap"
+            >
+              <Receipt size={14} className="mr-1.5 inline" /> 
+              <span>Site Claims {claimsCount > 0 && <span className="ml-1 bg-amber-500 text-white px-1.5 py-0.5 rounded-full text-[9px]">{claimsCount}</span>}</span>
+            </Button>
+            <Button 
+              variant={activeTab === 'history' ? 'primary' : 'ghost'} 
+              onClick={() => setActiveTab('history')} 
+              className="text-[11px] md:text-xs py-2 px-3 flex-1 whitespace-nowrap"
+            >
+              <CheckSquare size={14} className="mr-1.5 inline" /> <span>Cleared Ledger ({completedCount})</span>
+            </Button>
+          </div>
         </div>
       </div>
 
@@ -466,7 +537,7 @@ export default function AccountsDesk({ currentUser }) {
         <Card className="p-4 flex items-center space-x-4 border-l-4 border-amber-500 bg-white shadow-2xs">
           <div className="p-3 rounded-xl bg-amber-50 text-amber-600"><Receipt size={20} /></div>
           <div>
-            <p className="text-[10px] sm:text-xs font-bold text-slate-400 uppercase tracking-wider">Employee Claims Due</p>
+            <p className="text-[10px] sm:text-xs font-bold text-slate-400 uppercase tracking-wider">PM-Approved Site Claims</p>
             <h3 className="text-lg sm:text-xl font-black text-slate-900 mt-0.5">{claimsCount} Claims</h3>
           </div>
         </Card>
@@ -480,30 +551,58 @@ export default function AccountsDesk({ currentUser }) {
         </Card>
       </div>
 
-      {/* SEARCH BAR */}
-      <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-3 bg-slate-50 p-3 rounded-xl border border-slate-200">
-        <div className="flex-1 relative">
+      {/* SEARCH + PROJECT FILTER + PROJECT MANAGER FILTER BAR */}
+      <div className="grid grid-cols-1 md:grid-cols-12 gap-3 bg-slate-50 p-3 rounded-xl border border-slate-200">
+        <div className="md:col-span-6 relative">
           <Search className="absolute left-3 top-2.5 text-slate-400" size={15} />
           <input 
             type="text" 
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
-            placeholder={activeTab === 'employee_claims' ? "Search Claim Number, Employee Code, Name, or Project..." : "Search PO number, vendor, or project name..."} 
-            className="w-full bg-white border border-slate-200 rounded-lg pl-9 pr-4 py-1.5 text-xs text-slate-800 outline-none focus:border-[#2c2a57] shadow-3xs"
+            placeholder={activeTab === 'employee_claims' ? "Search Claim No, Employee, Vendor, or Project..." : "Search PO number, vendor, or project name..."} 
+            className="w-full bg-white border border-slate-200 rounded-lg pl-9 pr-4 py-2 text-xs text-slate-800 outline-none focus:border-[#2c2a57] shadow-3xs"
           />
+        </div>
+
+        <div className="md:col-span-3">
+          <select
+            value={projectFilter}
+            onChange={(e) => setProjectFilter(e.target.value)}
+            className="w-full bg-white border border-slate-200 rounded-lg px-3 py-2 text-xs font-semibold text-slate-700 outline-none focus:border-[#2c2a57] shadow-3xs"
+          >
+            <option value="ALL">All Projects</option>
+            {projectOptions.map(p => (
+              <option key={p.code} value={p.code}>
+                {p.code}{p.name ? ` — ${p.name}` : ''}
+              </option>
+            ))}
+          </select>
+        </div>
+
+        <div className="md:col-span-3">
+          <select
+            value={pmFilter}
+            onChange={(e) => setPmFilter(e.target.value)}
+            className="w-full bg-white border border-slate-200 rounded-lg px-3 py-2 text-xs font-semibold text-slate-700 outline-none focus:border-[#2c2a57] shadow-3xs"
+          >
+            <option value="ALL">All Project Managers</option>
+            {pmOptions.map(pm => (
+              <option key={pm} value={pm}>{pm}</option>
+            ))}
+          </select>
         </div>
       </div>
 
-      {/* 🎯 TAB 3: EMPLOYEE CLAIMS QUEUE (ACCOUNTS OPERATIONAL DISBURSEMENT) */}
+      {/* 🎯 TAB 3: SITE CLAIMS QUEUE (PM-APPROVED EMPLOYEE & VENDOR EXPENSES) */}
       {activeTab === 'employee_claims' && (
         <div className="space-y-6 animate-in fade-in duration-300">
           <div className="bg-amber-50 border border-amber-200 p-4 rounded-xl flex flex-col sm:flex-row justify-between items-start sm:items-center gap-2">
             <div>
               <h2 className="font-black text-amber-900 flex items-center gap-2 text-sm md:text-base">
-                <Receipt size={18} /> Employee Expense Claims Pending Bank Transfer (NEFT)
+                <Receipt size={18} /> PM-Approved Employee & Vendor Claims Pending Disbursement
               </h2>
               <p className="text-xs text-amber-700 mt-0.5">
-                Verify employee bill receipts, transfer funds, and enter the NEFT UTR. Recoverable claims will automatically route to the Invoice Desk.
+                Mark claims as disbursed immediately (UTR is optional if bank reference is pending). Client-billable claims route straight to Invoice & Recovery.
               </p>
             </div>
             <span className="text-xs font-bold text-amber-900 bg-amber-200/60 px-3 py-1 rounded-lg shrink-0">
@@ -514,77 +613,104 @@ export default function AccountsDesk({ currentUser }) {
           <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
             {filteredClaims.length === 0 ? (
               <Card className="p-12 text-center text-slate-400 border-dashed border-2 col-span-full">
-                No employee expense claims currently pending disbursement.
+                No PM-approved site expense claims currently pending disbursement.
               </Card>
             ) : (
-              filteredClaims.map(claim => (
-                <Card key={claim.id} className="p-0 overflow-hidden border-slate-200 shadow-sm flex flex-col justify-between">
-                  <div>
-                    <div className="bg-slate-50 p-3 border-b border-slate-100 flex justify-between items-center">
-                      <span className="font-mono font-black text-[#2c2a57] text-xs">{claim.claim_number}</span>
-                      <span className="text-[9px] font-bold uppercase text-slate-600 bg-white border border-slate-200 px-2 py-0.5 rounded">
-                        {claim.expense_category}
-                      </span>
-                    </div>
-                    
-                    <div className="p-4 space-y-3 text-xs">
-                      <div className="flex justify-between items-start">
-                        <div>
-                          <p className="font-black text-slate-800 text-sm">{claim.project_code}</p>
-                          <p className="text-slate-500 font-medium">Claimant: {claim.emp_name} ({claim.emp_code})</p>
+              filteredClaims.map(claim => {
+                const isVendor = claim.expense_type === 'Vendor' || (claim.emp_code && String(claim.emp_code).startsWith('VND-'));
+                const pName = resolveProjectName(claim.project_code, claim.project_name);
+
+                return (
+                  <Card key={claim.id} className="p-0 overflow-hidden border-slate-200 shadow-sm flex flex-col justify-between bg-white">
+                    <div>
+                      <div className="bg-slate-50 p-3 border-b border-slate-100 flex justify-between items-center gap-2">
+                        <div className="flex items-center gap-1.5">
+                          <span className="font-mono font-black text-[#2c2a57] text-xs">{claim.claim_number}</span>
+                          <span className={`text-[9px] font-black uppercase px-1.5 py-0.5 rounded flex items-center gap-1 ${isVendor ? 'bg-slate-800 text-white' : 'bg-indigo-100 text-indigo-700'}`}>
+                            {isVendor ? <Building2 size={10} /> : <User size={10} />}
+                            {isVendor ? 'Vendor' : 'Employee'}
+                          </span>
                         </div>
-                        <span className={`text-[9px] font-bold px-2 py-0.5 rounded ${claim.is_billable_to_client ? 'bg-cyan-50 text-cyan-700 border border-cyan-200' : 'bg-slate-100 text-slate-600'}`}>
-                          {claim.is_billable_to_client ? 'Client Billable' : 'Company Cost'}
+                        <span className="text-[9px] font-bold uppercase text-slate-600 bg-white border border-slate-200 px-2 py-0.5 rounded truncate max-w-[120px]">
+                          {claim.expense_category}
                         </span>
                       </div>
-
-                      <div className="bg-slate-50 p-3 rounded-lg border border-slate-200 flex justify-between items-center">
-                        <div>
-                          <span className="text-[9px] font-bold uppercase text-slate-400 block">Amount Payable</span>
-                          <span className="font-mono font-black text-slate-900 text-base">₹{claim.total_amount.toLocaleString('en-IN', { minimumFractionDigits: 2 })}</span>
+                      
+                      <div className="p-4 space-y-3 text-xs">
+                        <div className="flex justify-between items-start gap-2">
+                          <div>
+                            <p className="font-black text-[#2c2a57] text-sm">
+                              {claim.project_code}{pName ? ` — ${pName}` : ''}
+                            </p>
+                            {isVendor ? (
+                              <p className="text-slate-600 font-semibold mt-0.5">
+                                Vendor: {claim.vendor_name || claim.emp_name} ({claim.vendor_invoice_no || String(claim.emp_code || '').replace('VND-', '')})
+                              </p>
+                            ) : (
+                              <p className="text-slate-500 font-medium mt-0.5">
+                                Employee: {claim.emp_name} ({claim.emp_code})
+                              </p>
+                            )}
+                            {claim.project_manager_name && (
+                              <p className="text-[10px] text-emerald-700 font-bold mt-1">
+                                Approved by PM: {claim.project_manager_name}
+                              </p>
+                            )}
+                          </div>
+                          <span className={`text-[9px] font-bold px-2 py-0.5 rounded shrink-0 ${claim.is_billable_to_client ? 'bg-cyan-50 text-cyan-700 border border-cyan-200' : 'bg-slate-100 text-slate-600'}`}>
+                            {claim.is_billable_to_client ? 'Client Billable' : 'Company Cost'}
+                          </span>
                         </div>
-                        <button 
-                          onClick={() => handlePreview(claim.receipt_url, `Receipt: ${claim.claim_number}`)}
-                          className="text-[10px] font-bold text-indigo-600 bg-indigo-50 hover:bg-indigo-100 border border-indigo-200 px-2.5 py-1.5 rounded flex items-center gap-1"
-                        >
-                          <ExternalLink size={12} /> View Bill
-                        </button>
+
+                        <div className="bg-slate-50 p-3 rounded-lg border border-slate-200 flex justify-between items-center">
+                          <div>
+                            <span className="text-[9px] font-bold uppercase text-slate-400 block">Amount Payable</span>
+                            <span className="font-mono font-black text-slate-900 text-base">₹{Number(claim.total_amount || 0).toLocaleString('en-IN', { minimumFractionDigits: 2 })}</span>
+                          </div>
+                          <button 
+                            onClick={() => handlePreview(claim.receipt_url, `Receipt: ${claim.claim_number}`)}
+                            className="text-[10px] font-bold text-indigo-600 bg-indigo-50 hover:bg-indigo-100 border border-indigo-200 px-2.5 py-1.5 rounded flex items-center gap-1"
+                          >
+                            <ExternalLink size={12} /> View Bill
+                          </button>
+                        </div>
+                        <p className="text-[10px] text-slate-400 font-mono">Submitted on: {claim.created_at}</p>
                       </div>
-
-                      <p className="text-[10px] text-slate-400 font-mono">Submitted on: {claim.created_at}</p>
                     </div>
-                  </div>
 
-                  <div className="p-4 bg-slate-50 border-t border-slate-100 space-y-2">
-                    <label className="text-[9px] font-black uppercase text-slate-500 tracking-wider block">NEFT UTR Number *</label>
-                    <div className="flex gap-2">
-                      <input 
-                        type="text" 
-                        placeholder="e.g. UTRN98234123" 
-                        value={claimUtrForms[claim.id] || ''}
-                        onChange={(e) => setClaimUtrForms(prev => ({ ...prev, [claim.id]: e.target.value }))}
-                        className="w-full text-xs px-2.5 py-1.5 border border-slate-200 rounded-lg outline-none focus:border-indigo-500 bg-white"
-                      />
-                      <Button 
-                        variant="primary" 
-                        onClick={() => handleDisburseClaim(claim.id, claim.claim_number)}
-                        disabled={claimSubmitting}
-                        className="bg-[#0b9c54] hover:bg-emerald-600 text-xs px-3 shrink-0"
-                      >
-                        <Send size={12} className="mr-1 inline" /> Disburse
-                      </Button>
+                    <div className="p-4 bg-slate-50 border-t border-slate-100 space-y-2">
+                      <label className="text-[9px] font-black uppercase text-slate-500 tracking-wider block">
+                        NEFT / UTR Number (Optional — Leave blank if temporary)
+                      </label>
+                      <div className="flex flex-col sm:flex-row gap-2">
+                        <input 
+                          type="text" 
+                          placeholder="Optional UTR (e.g. UTRN98234123)" 
+                          value={claimUtrForms[claim.id] || ''}
+                          onChange={(e) => setClaimUtrForms(prev => ({ ...prev, [claim.id]: e.target.value }))}
+                          className="w-full text-xs px-2.5 py-2 border border-slate-200 rounded-lg outline-none focus:border-indigo-500 bg-white"
+                        />
+                        <Button 
+                          variant="primary" 
+                          onClick={() => handleDisburseClaim(claim.id, claim.claim_number)}
+                          disabled={claimSubmitting}
+                          className="bg-[#0b9c54] hover:bg-emerald-600 text-xs px-3 py-2 shrink-0 w-full sm:w-auto"
+                        >
+                          <Send size={12} className="mr-1 inline" /> Mark Disbursed
+                        </Button>
+                      </div>
                     </div>
-                  </div>
-                </Card>
-              ))
+                  </Card>
+                );
+              })
             )}
           </div>
         </div>
       )}
 
-      {/* 📱 MOBILE RESPONSIVE CARD VIEW (Hidden on md and up) */}
+      {/* 📱 MOBILE & TABLET RESPONSIVE CARD VIEW (Hidden on lg and up) */}
       {activeTab !== 'employee_claims' && (
-        <div className="md:hidden space-y-4">
+        <div className="lg:hidden space-y-4">
           {filteredOrders.length === 0 ? (
             <Card className="p-8 text-center text-slate-400 text-sm border-dashed border-2">
               No orders found in this view.
@@ -599,12 +725,15 @@ export default function AccountsDesk({ currentUser }) {
               const metrics = getLeaseMetrics(po);
               return (
                 <Card key={po.po_number} className={`p-4 space-y-4 bg-white border-slate-200 ${isPartiallyPaid ? 'border-l-4 border-l-amber-500' : ''}`}>
-                  <div className="flex justify-between items-start border-b border-slate-100 pb-3">
+                  <div className="flex justify-between items-start border-b border-slate-100 pb-3 gap-2">
                     <div>
                       <div className="font-mono font-black text-[#2c2a57] text-sm">{po.po_number}</div>
                       <div className="text-[10px] text-slate-400 font-mono mt-0.5">{po.ticket_number}</div>
+                      <div className="text-xs font-bold text-[#2c2a57] mt-1">
+                        {po.project_code} — {po.project_name}
+                      </div>
                     </div>
-                    <div className="flex flex-col items-end gap-2">
+                    <div className="flex flex-col items-end gap-2 shrink-0">
                       <StatusBadge status={po.status} />
                       {isPartiallyPaid && (
                         <button onClick={() => toggleExpandRow(po.po_number, po.ticket_number)} className="flex items-center gap-1 text-[10px] font-bold text-indigo-600 bg-indigo-50 px-2 py-1 rounded">
@@ -695,7 +824,6 @@ export default function AccountsDesk({ currentUser }) {
                           <ExternalLink size={10} />
                         </button>
                       )}
-
                       {po.proforma_invoice_url ? (
                         <button 
                           onClick={() => handlePreview(po.proforma_invoice_url, `Proforma Invoice #${po.invoice_no}`)} 
@@ -707,7 +835,6 @@ export default function AccountsDesk({ currentUser }) {
                       ) : (
                         <span className="text-[10px] text-slate-400 italic bg-slate-50 px-2 py-1 rounded w-full block">No PI Attached</span>
                       )}
-
                       {po.tax_invoice_url ? (
                         <button 
                           onClick={() => handlePreview(po.tax_invoice_url, `Tax Invoice #${po.tax_invoice_no}`)} 
@@ -744,7 +871,7 @@ export default function AccountsDesk({ currentUser }) {
                       </div>
                     ) : (
                       <div className="bg-emerald-50 border border-emerald-100 rounded-lg p-3 text-center space-y-1">
-                        <span className="text-[11px] font-bold text-emerald-700 block">Final UTR: {po.utr_no}</span>
+                        <span className="text-[11px] font-bold text-emerald-700 block">UTR: {po.utr_no || 'Pending'}</span>
                         <span className="text-[9px] font-bold text-emerald-600 block">100% Cleared: ₹{(po.disbursed_amount || po.grand_total).toLocaleString('en-IN', { minimumFractionDigits: 2 })}</span>
                       </div>
                     )}
@@ -756,15 +883,15 @@ export default function AccountsDesk({ currentUser }) {
         </div>
       )}
 
-      {/* 💻 DESKTOP TABLE VIEW (Hidden on small screens) */}
+      {/* 💻 DESKTOP TABLE VIEW (Visible on lg and up) */}
       {activeTab !== 'employee_claims' && (
-        <Card className="hidden md:block overflow-hidden border-slate-200 shadow-sm bg-white">
+        <Card className="hidden lg:block overflow-hidden border-slate-200 shadow-sm bg-white">
           <div className="overflow-x-auto custom-scrollbar">
             <table className="w-full text-left border-collapse min-w-[1100px]">
               <thead>
                 <tr className="text-[10px] uppercase font-black tracking-wider text-slate-400 bg-slate-50 border-b border-slate-200">
                   <th className="p-4 w-40">PO / Ticket Code</th>
-                  <th className="p-4 w-44">Project Scope</th>
+                  <th className="p-4 w-48">Project Scope</th>
                   <th className="p-4 w-48">Vendor Information</th>
                   <th className="p-4 text-right w-44">Financial Breakdown</th>
                   <th className="p-4 w-60">Document Vault & Terms</th>
@@ -802,8 +929,11 @@ export default function AccountsDesk({ currentUser }) {
                           </td>
                           
                           <td className="p-4 align-top">
-                            <div className="font-bold text-slate-800">{po.project_code}</div>
-                            <div className="text-[10px] text-slate-500 truncate w-40" title={po.project_name}>{po.project_name}</div>
+                            <div className="font-bold text-[#2c2a57]">{po.project_code}</div>
+                            <div className="text-[11px] font-semibold text-slate-600 truncate w-44" title={po.project_name}>{po.project_name}</div>
+                            {po.project_manager && (
+                              <div className="text-[9px] text-slate-400 font-mono mt-0.5">PM: {po.project_manager}</div>
+                            )}
                           </td>
                           
                           <td className="p-4 align-top">
@@ -907,8 +1037,8 @@ export default function AccountsDesk({ currentUser }) {
                             ) : (
                               <div className="space-y-1.5 text-center flex flex-col items-center">
                                 <span className="text-[10px] font-bold text-emerald-700 bg-emerald-50 px-2 py-1 rounded-md border border-emerald-200 flex flex-col w-full">
-                                  <span className="text-[8px] text-emerald-500 uppercase tracking-widest">Final UTR No:</span>
-                                  {po.utr_no}
+                                  <span className="text-[8px] text-emerald-500 uppercase tracking-widest">UTR / Ref:</span>
+                                  {po.utr_no || 'Disbursed'}
                                 </span>
                                 <span className="text-[9px] font-bold text-slate-500">
                                   Total Paid: ₹{(po.disbursed_amount || po.grand_total).toLocaleString('en-IN', { minimumFractionDigits: 2 })}
@@ -1094,10 +1224,10 @@ export default function AccountsDesk({ currentUser }) {
 
                   <div className="space-y-1 mt-2">
                     <Input 
-                      label={metrics?.isOffsetPhase ? "Adjustment Reference Number *" : "Bank UTR / Transaction Reference Number *"} 
+                      label={metrics?.isOffsetPhase ? "Adjustment Reference Number (Optional)" : "Bank UTR / Reference Number (Optional — Leave blank if temporary)"} 
                       value={utrNo} 
                       onChange={e => setUtrNo(e.target.value)} 
-                      placeholder="e.g. UTR1234567890AX" 
+                      placeholder="Optional — e.g. UTR1234567890AX" 
                       className="font-mono text-sm uppercase"
                     />
                   </div>
@@ -1151,7 +1281,7 @@ export default function AccountsDesk({ currentUser }) {
                   disabled={submitting || ((parseFloat(disbursedAmount)||0) + (parseFloat(tdsAmount)||0)) <= 0} 
                   className={`px-6 py-2 shadow-sm text-xs ${metrics?.isOffsetPhase ? 'bg-rose-600 hover:bg-rose-700' : 'bg-[#0b9c54] hover:bg-emerald-600'}`}
                 >
-                  {submitting ? "Processing..." : (metrics?.isOffsetPhase ? "Log Formal Offset" : "Confirm & Send Funds")}
+                  {submitting ? "Processing..." : (metrics?.isOffsetPhase ? "Log Formal Offset" : "Mark Disbursed")}
                 </Button>
               </div>
             </div>

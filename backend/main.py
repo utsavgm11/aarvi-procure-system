@@ -11,14 +11,13 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import StreamingResponse
 from sqlalchemy.orm import Session
-from sqlalchemy import or_  
-from database import get_db , SessionLocal
+from sqlalchemy import or_, text
+from database import get_db, SessionLocal
 import models
 from email_service import send_workflow_email
 import cloudinary
 import cloudinary.uploader
 from apscheduler.schedulers.background import BackgroundScheduler
-
 # 🎯 PURE PYTHON ENGINES (Zero System Dependencies for Render.com)
 from xhtml2pdf import pisa
 from docx import Document
@@ -29,6 +28,7 @@ from docx.enum.table import WD_TABLE_ALIGNMENT
 # 1. System Logging Configurations
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("AarviProcure")
+
 app = FastAPI(title="Aarvi Encon - Workflow ERP Engine", version="3.2.0")
 
 # 🎯 Configure Cloudinary securely
@@ -56,6 +56,100 @@ app.add_middleware(
 # 🎯 GLOBAL IST TIME ENGINE
 def get_ist_time():
     return datetime.utcnow() + timedelta(hours=5, minutes=30)
+
+# 🎯 SAFE SCHEMA MIGRATION FOR EXPENSE_CLAIMS (Runs on Startup)
+def ensure_expense_claim_columns():
+    """Safely adds Update #1 columns to expense_claims if not yet migrated in DB."""
+    db = SessionLocal()
+    try:
+        table_name = getattr(models.ExpenseClaim, "__tablename__", "expense_claims")
+        alter_statements = [
+            f"ALTER TABLE {table_name} ADD COLUMN IF NOT EXISTS expense_type VARCHAR(50) DEFAULT 'Employee'",
+            f"ALTER TABLE {table_name} ADD COLUMN IF NOT EXISTS project_name VARCHAR(255)",
+            f"ALTER TABLE {table_name} ADD COLUMN IF NOT EXISTS assigned_pm_id INTEGER",
+            f"ALTER TABLE {table_name} ADD COLUMN IF NOT EXISTS project_manager_name VARCHAR(255)",
+            f"ALTER TABLE {table_name} ADD COLUMN IF NOT EXISTS vendor_name VARCHAR(255)",
+            f"ALTER TABLE {table_name} ADD COLUMN IF NOT EXISTS vendor_invoice_no VARCHAR(255)",
+            f"ALTER TABLE {table_name} ADD COLUMN IF NOT EXISTS remarks TEXT",
+            f"ALTER TABLE {table_name} ADD COLUMN IF NOT EXISTS pm_remarks TEXT",
+            f"ALTER TABLE {table_name} ADD COLUMN IF NOT EXISTS pm_approved_at TIMESTAMP",
+            f"ALTER TABLE {table_name} ADD COLUMN IF NOT EXISTS submitted_by_id INTEGER",
+            f"ALTER TABLE {table_name} ADD COLUMN IF NOT EXISTS submitted_by_name VARCHAR(255)"
+        ]
+        for stmt in alter_statements:
+            try:
+                db.execute(text(stmt))
+                db.commit()
+            except Exception:
+                db.rollback()
+    except Exception as e:
+        logger.warning(f"Schema check skipped or already up to date: {str(e)}")
+    finally:
+        db.close()
+
+# Helper to resolve project_name & PM info even for older ExpenseClaim rows
+def resolve_expense_metadata(db: Session, claim):
+    p_code = getattr(claim, "project_code", "") or ""
+    p_name = getattr(claim, "project_name", None)
+    pm_id = getattr(claim, "assigned_pm_id", None)
+    pm_name = getattr(claim, "project_manager_name", None)
+
+    # Fallback: read from database columns directly via raw SQL if models.py hasn't added attributes yet
+    if p_name is None and not hasattr(models.ExpenseClaim, "project_name"):
+        try:
+            table_name = getattr(models.ExpenseClaim, "__tablename__", "expense_claims")
+            row = db.execute(
+                text(
+                    f"SELECT expense_type, project_name, assigned_pm_id, project_manager_name, "
+                    f"vendor_name, vendor_invoice_no, remarks, pm_remarks "
+                    f"FROM {table_name} WHERE id = :cid"
+                ),
+                {"cid": claim.id}
+            ).mappings().first()
+            if row:
+                return {
+                    "expense_type": row.get("expense_type") or ("Vendor" if str(claim.emp_code or "").startswith("VND-") else "Employee"),
+                    "project_name": row.get("project_name") or "",
+                    "assigned_pm_id": row.get("assigned_pm_id"),
+                    "project_manager_name": row.get("project_manager_name") or "",
+                    "vendor_name": row.get("vendor_name") or (claim.emp_name if str(claim.emp_code or "").startswith("VND-") else ""),
+                    "vendor_invoice_no": row.get("vendor_invoice_no") or (str(claim.emp_code or "").replace("VND-", "") if str(claim.emp_code or "").startswith("VND-") else ""),
+                    "remarks": row.get("remarks") or "",
+                    "pm_remarks": row.get("pm_remarks") or "",
+                }
+        except Exception:
+            db.rollback()
+
+    # Fallback lookup from MaterialTicket if project_name or PM is blank
+    if (not p_name or not pm_name) and p_code:
+        ref_ticket = db.query(models.MaterialTicket).filter(
+            models.MaterialTicket.project_code == p_code
+        ).order_by(models.MaterialTicket.id.desc()).first()
+        if ref_ticket:
+            if not p_name:
+                p_name = ref_ticket.project_name
+            if not pm_id and ref_ticket.assigned_project_manager_id:
+                pm_id = ref_ticket.assigned_project_manager_id
+            if not pm_name and ref_ticket.assigned_project_manager_id:
+                pm_u = db.query(models.User).filter(models.User.id == ref_ticket.assigned_project_manager_id).first()
+                if pm_u:
+                    pm_name = pm_u.name
+
+    is_vendor_fallback = str(getattr(claim, "emp_code", "") or "").startswith("VND-")
+    exp_type = getattr(claim, "expense_type", None) or ("Vendor" if is_vendor_fallback else "Employee")
+    v_name = getattr(claim, "vendor_name", None) or (claim.emp_name if exp_type == "Vendor" else "")
+    v_inv = getattr(claim, "vendor_invoice_no", None) or (str(claim.emp_code or "").replace("VND-", "") if exp_type == "Vendor" else "")
+
+    return {
+        "expense_type": exp_type,
+        "project_name": p_name or "",
+        "assigned_pm_id": pm_id,
+        "project_manager_name": pm_name or "",
+        "vendor_name": v_name or "",
+        "vendor_invoice_no": v_inv or "",
+        "remarks": getattr(claim, "remarks", "") or "",
+        "pm_remarks": getattr(claim, "pm_remarks", "") or "",
+    }
 
 # -------------------------------------------------------------------
 # PYDANTIC INCOMING DATA VALIDATORS
@@ -199,15 +293,30 @@ def get_dynamic_material_types(db: Session = Depends(get_db)):
 # -------------------------------------------------------------------
 @app.get("/api/projects", response_model=List[dict])
 def get_registered_projects(db: Session = Depends(get_db)):
-    """Fetch distinct existing project codes and names for Site Coordinators."""
+    """Fetch distinct existing project codes and names for Site Coordinators and filters."""
     projects = db.query(
         models.MaterialTicket.project_code,
         models.MaterialTicket.project_name
     ).distinct().all()
     
+    proj_map = {}
+    for code, name in projects:
+        if code and name and code not in proj_map:
+            proj_map[code] = name
+
+    # Also include any projects registered via ExpenseClaim
+    if hasattr(models.ExpenseClaim, "project_name"):
+        exp_projects = db.query(
+            models.ExpenseClaim.project_code,
+            models.ExpenseClaim.project_name
+        ).distinct().all()
+        for code, name in exp_projects:
+            if code and name and code not in proj_map:
+                proj_map[code] = name
+
     return [
-        {"project_code": p[0], "project_name": p[1]}
-        for p in projects if p[0] and p[1]
+        {"project_code": code, "project_name": name}
+        for code, name in proj_map.items()
     ]
 
 # -------------------------------------------------------------------
@@ -1468,7 +1577,7 @@ def get_finalized_purchase_orders(
     """
     Fetch finalized POs for the Master Ledger.
     - Project Managers only see POs assigned to their user_id.
-    - Directors, Purchase, Accounts, and Admins see ALL POs.
+    - Directors, Purchase, Accounts, Invoice Team, and Admins see ALL POs.
     """
     query = db.query(
         models.PurchaseOrder, 
@@ -2087,6 +2196,22 @@ def get_user_notifications(user_id: int, db: Session = Depends(get_db)):
                 "message": f"New requisition {t.ticket_number} requires your technical vetting signature.",
                 "link": f"/dashboard/vetting"
             })
+
+        # 🎯 Notify Project Manager of pending site expenses (Employee / Vendor)
+        if user.role == "Project Manager":
+            pm_claims = db.query(models.ExpenseClaim).filter(
+                models.ExpenseClaim.status == "Pending PM Approval"
+            ).all()
+            for c in pm_claims:
+                meta = resolve_expense_metadata(db, c)
+                if meta["assigned_pm_id"] is None or int(meta["assigned_pm_id"]) == int(user_id):
+                    notifications.append({
+                        "id": f"pm-exp-{c.claim_number}",
+                        "type": "action",
+                        "message": f"Site {meta['expense_type']} Expense {c.claim_number} ({c.project_code}) requires your approval.",
+                        "link": f"/dashboard/management"
+                    })
+
     elif user.role == "Purchase Executive":
         pending_sourcing = db.query(models.MaterialTicket).filter(models.MaterialTicket.status == "Pending Sourcing").all()
         for t in pending_sourcing:
@@ -2119,6 +2244,7 @@ def get_sidebar_counts(user_id: int, role: str, db: Session = Depends(get_db)):
         "pending_approvals": 0,
         "pending_vetting": 0,
         "pending_disbursements": 0,
+        "pending_employee_claims": 0,
         "coordinator_queries": 0,
         "pending_invoice_generation": 0, 
         "pending_client_recovery": 0     
@@ -2149,34 +2275,60 @@ def get_sidebar_counts(user_id: int, role: str, db: Session = Depends(get_db)):
         counts["po_ledger_alerts"] = db.query(models.MaterialTicket).filter(models.MaterialTicket.status.in_(["Partially Delivered", "Material Discrepancy Raised"])).count()
         
     elif role == "Project Manager":
-        counts["pending_approvals"] = db.query(models.MaterialTicket).filter(
+        commercial_pending = db.query(models.MaterialTicket).filter(
             or_(
                 models.MaterialTicket.assigned_project_manager_id == user_id,
                 models.MaterialTicket.assigned_project_manager_id == None
             ),
             models.MaterialTicket.status.in_(["Pending Project Manager", "PI Pending PM Approval"])
         ).count()
+
+        # Include pending site expense approvals in PM badge count
+        pm_exp_pending = 0
+        for c in db.query(models.ExpenseClaim).filter(models.ExpenseClaim.status == "Pending PM Approval").all():
+            meta = resolve_expense_metadata(db, c)
+            if meta["assigned_pm_id"] is None or int(meta["assigned_pm_id"]) == int(user_id):
+                pm_exp_pending += 1
+
+        counts["pending_approvals"] = commercial_pending + pm_exp_pending
         counts["po_ledger_alerts"] = db.query(models.MaterialTicket).filter(models.MaterialTicket.status.in_(["Partially Delivered", "Material Discrepancy Raised"])).count()
     
     if role in ["Accounts Executive", "Accounts", "Finance Manager"]:
         counts["pending_disbursements"] = db.query(models.MaterialTicket).filter(models.MaterialTicket.status == "PI Approved - Sent to Accounts").count()
         counts["po_ledger_alerts"] = db.query(models.MaterialTicket).filter(models.MaterialTicket.status.in_(["Partially Delivered", "Material Discrepancy Raised"])).count()
         
-        # 🎯 Add counts for Accounts Employee Claim Queue
+        # 🎯 Add counts for PM-approved Site Claims Queue in Accounts
         counts["pending_employee_claims"] = db.query(models.ExpenseClaim).filter(models.ExpenseClaim.status == "Pending Accounts").count()
 
-    # 🎯 Add counts for Invoice & Billing Team
-    if role in ["Invoice Team", "Accounts Executive", "Finance Manager", "Admin"]:
-        counts["pending_invoice_generation"] = db.query(models.ExpenseClaim).filter(
+    # 🎯 Add counts for Invoice & Recovery Desk across shared roles (PM scoped to own projects; others see all)
+    if role in ["Invoice Team", "Accounts Executive", "Accounts", "Finance Manager", "Purchase Executive", "Director", "Project Manager", "Admin"]:
+        inv_claims = db.query(models.ExpenseClaim).filter(
             models.ExpenseClaim.status == "Paid to Employee",
             models.ExpenseClaim.is_billable_to_client == True
-        ).count()
-        
-        counts["pending_client_recovery"] = db.query(models.ExpenseClaim).filter(
+        ).all()
+        rec_claims = db.query(models.ExpenseClaim).filter(
             models.ExpenseClaim.status == "Invoiced to Client",
             models.ExpenseClaim.is_billable_to_client == True,
             models.ExpenseClaim.is_recovered == False
-        ).count()
+        ).all()
+
+        if role == "Project Manager":
+            pm_projects = {
+                r[0] for r in db.query(models.MaterialTicket.project_code).filter(
+                    models.MaterialTicket.assigned_project_manager_id == user_id
+                ).distinct().all() if r[0]
+            }
+            counts["pending_invoice_generation"] = sum(
+                1 for c in inv_claims
+                if resolve_expense_metadata(db, c)["assigned_pm_id"] == user_id or c.project_code in pm_projects
+            )
+            counts["pending_client_recovery"] = sum(
+                1 for c in rec_claims
+                if resolve_expense_metadata(db, c)["assigned_pm_id"] == user_id or c.project_code in pm_projects
+            )
+        else:
+            counts["pending_invoice_generation"] = len(inv_claims)
+            counts["pending_client_recovery"] = len(rec_claims)
 
     return counts
 
@@ -2273,12 +2425,17 @@ def get_pending_disbursement_pos(db: Session = Depends(get_db)):
         
         already_disbursed = float(getattr(po_obj, 'disbursed_amount', 0) or 0) if po_obj else 0.0
         remaining_balance = grand_total - already_disbursed
+
+        pm_user = db.query(models.User).filter(models.User.id == ticket_obj.assigned_project_manager_id).first()
+        project_manager = pm_user.name if pm_user else ""
         
         response.append({
             "po_number": po_obj.po_number if po_obj else f"PO-{ticket_obj.ticket_number.split('-')[-1]}",
             "ticket_number": ticket_obj.ticket_number,
             "project_name": ticket_obj.project_name,
             "project_code": ticket_obj.project_code,
+            "project_manager": project_manager,
+            "pm_id": ticket_obj.assigned_project_manager_id,
             "vendor_name": primary_vendor,
             "vendor_email": getattr(primary_quote, 'vendor_email', 'N/A') if primary_quote else 'N/A',
             "vendor_contact": getattr(primary_quote, 'vendor_contact', 'N/A') if primary_quote else 'N/A',
@@ -2337,8 +2494,9 @@ async def process_po_disbursement(
     new_total_disbursed = previous_disbursed + float(disbursed_amount) + float(tds_amount)
     po.disbursed_amount = new_total_disbursed
     
-    po.utr_no = utr_no
-    po.payment_date = payment_date
+    final_utr = utr_no.strip() if utr_no and utr_no.strip() else "DISBURSED-PENDING-UTR"
+    po.utr_no = final_utr
+    po.payment_date = payment_date or get_ist_time().strftime('%Y-%m-%d')
     po.payment_remark = payment_remark
     
     if file:
@@ -2369,10 +2527,10 @@ async def process_po_disbursement(
         # 🎯 FIX #5: Master PO Status mapping - Order closed if fully delivered and paid
         if remaining_balance > 1.0:
             ticket.status = "Delivered - GRN Logged" if is_delivered else "Partially Disbursed"
-            log_msg = f"Partial Payment UTR {utr_no} logged (Bank Transfer: ₹{float(disbursed_amount):,.2f} | TDS Deducted: ₹{float(tds_amount):,.2f}). Total Disbursed: ₹{new_total_disbursed:,.2f} / ₹{grand_total:,.2f}. Outstanding Balance: ₹{remaining_balance:,.2f}."
+            log_msg = f"Partial Payment Ref {final_utr} logged (Bank Transfer: ₹{float(disbursed_amount):,.2f} | TDS Deducted: ₹{float(tds_amount):,.2f}). Total Disbursed: ₹{new_total_disbursed:,.2f} / ₹{grand_total:,.2f}. Outstanding Balance: ₹{remaining_balance:,.2f}."
         else:
             ticket.status = "Closed / Completed" if is_delivered else "Dispatched"
-            log_msg = f"Final Payment UTR {utr_no} logged (Bank Transfer: ₹{float(disbursed_amount):,.2f} | TDS Deducted: ₹{float(tds_amount):,.2f}). Order 100% Financially Cleared (Total: ₹{new_total_disbursed:,.2f})."
+            log_msg = f"Final Payment Ref {final_utr} logged (Bank Transfer: ₹{float(disbursed_amount):,.2f} | TDS Deducted: ₹{float(tds_amount):,.2f}). Order 100% Financially Cleared (Total: ₹{new_total_disbursed:,.2f})."
             if is_delivered:
                 log_msg += " Order is fully delivered and paid. Closed / Completed."
             else:
@@ -2770,8 +2928,6 @@ def renew_recurring_contract(
 # -------------------------------------------------------------------
 @app.get("/api/analytics/director-summary", response_model=dict)
 def get_director_analytics_summary(db: Session = Depends(get_db)):
-
-
     closed_statuses = ["Delivered - GRN Logged", "Contract Terminated & Closed", "Rejected", "Closed / Completed"]
     
     active_count = db.query(models.MaterialTicket).filter(
@@ -2845,31 +3001,46 @@ def get_director_analytics_summary(db: Session = Depends(get_db)):
             project_spend_map[p_code]["category_breakdown"].get(cat_key, 0.0) + amount
         )
 
-    # 2. 🎯 Process Employee Expense Claims (Reimbursements & Client Recovery)
-    all_expense_claims = db.query(models.ExpenseClaim).all()
+    # 2. 🎯 Process Employee & Vendor Site Expense Claims (Excluding Rejected)
+    all_expense_claims = db.query(models.ExpenseClaim).filter(
+        models.ExpenseClaim.status != "Rejected by PM"
+    ).all()
     for claim in all_expense_claims:
+        meta = resolve_expense_metadata(db, claim)
         claim_amt = float(claim.total_amount or 0.0)
         total_spend += claim_amt
-
         if claim.is_billable_to_client:
             reimbursable_spend += claim_amt
         else:
             non_reimbursable_spend += claim_amt
 
-        # Normalize claim category (e.g., "Daily Allowance", "Transport", "Food")
         raw_cat = (claim.expense_category or "OTHER").strip().upper()
-        cat_key = "FOOD" if "FOOD" in raw_cat else ("VEHICLE" if ("TRANSPORT" in raw_cat or "TRAVEL" in raw_cat) else raw_cat)
+        cat_key = (
+            "FOOD" if "FOOD" in raw_cat
+            else "VEHICLE" if ("TRANSPORT" in raw_cat or "TRAVEL" in raw_cat)
+            else "ACCOMMODATION" if ("ACCOMMODATION" in raw_cat or "ROOM" in raw_cat or "GUEST" in raw_cat)
+            else raw_cat
+        )
         
         if cat_key not in category_spend:
             category_spend[cat_key] = 0.0
         category_spend[cat_key] += claim_amt
 
         p_code = claim.project_code or "UNKNOWN"
+        p_name = meta["project_name"] or p_code
+        claim_pm_name = meta["project_manager_name"] or "Direct Claim"
+
+        if claim_pm_name != "Direct Claim":
+            if claim_pm_name not in pm_spend_map:
+                pm_spend_map[claim_pm_name] = {"pm_name": claim_pm_name, "total_spend": 0.0, "po_count": set()}
+            pm_spend_map[claim_pm_name]["total_spend"] += claim_amt
+            pm_spend_map[claim_pm_name]["po_count"].add(claim.claim_number)
+
         if p_code not in project_spend_map:
             project_spend_map[p_code] = {
                 "project_code": p_code,
-                "project_name": p_code,
-                "pm_name": "Direct Claim",
+                "project_name": p_name,
+                "pm_name": claim_pm_name,
                 "category": cat_key,
                 "total_spend": 0.0,
                 "ticket_count": set(),
@@ -2915,19 +3086,57 @@ def get_director_analytics_summary(db: Session = Depends(get_db)):
         "all_projects": all_projects
     }
 
-
-
 # =====================================================================
-# 🎯 NEW: EMPLOYEE REIMBURSEMENT & CLIENT RECOVERY ENDPOINTS
+# 🎯 UPDATED: EMPLOYEE & VENDOR SITE EXPENSE + PM APPROVAL + RECOVERY
 # =====================================================================
+def serialize_expense_claim(db: Session, c):
+    meta = resolve_expense_metadata(db, c)
+    return {
+        "id": c.id,
+        "claim_number": c.claim_number,
+        "expense_type": meta["expense_type"],
+        "project_code": c.project_code,
+        "project_name": meta["project_name"],
+        "assigned_pm_id": meta["assigned_pm_id"],
+        "project_manager_name": meta["project_manager_name"],
+        "emp_code": c.emp_code,
+        "emp_name": c.emp_name,
+        "vendor_name": meta["vendor_name"],
+        "vendor_invoice_no": meta["vendor_invoice_no"],
+        "expense_category": c.expense_category,
+        "total_amount": float(c.total_amount or 0),
+        "remarks": meta["remarks"],
+        "pm_remarks": meta["pm_remarks"],
+        "receipt_url": c.receipt_url,
+        "is_billable_to_client": bool(c.is_billable_to_client),
+        "status": c.status,
+        "neft_utr": getattr(c, "neft_utr", "") or "",
+        "client_invoice_no": getattr(c, "client_invoice_no", "") or "",
+        "is_recovered": bool(getattr(c, "is_recovered", False)),
+        "created_at": c.created_at.strftime('%d-%b-%Y') if getattr(c, "created_at", None) else "N/A",
+        "paid_date": c.paid_at.strftime('%d-%b-%Y') if getattr(c, "paid_at", None) else "",
+        "invoiced_date": c.invoiced_at.strftime('%d-%b-%Y') if getattr(c, "invoiced_at", None) else "",
+        "recovered_date": c.recovered_at.strftime('%d-%b-%Y') if getattr(c, "recovered_at", None) else ""
+    }
+
 @app.post("/api/expenses/submit", status_code=201)
-async def submit_employee_expense_claim(
+async def submit_site_expense_claim(
+    background_tasks: BackgroundTasks,
     project_code: str = Form(...),
     emp_code: str = Form(...),
     emp_name: str = Form(...),
     expense_category: str = Form(...),
     total_amount: float = Form(...),
     is_billable_to_client: str = Form("false"),
+    expense_type: str = Form("Employee"),
+    project_name: str = Form(""),
+    assigned_pm_id: Optional[str] = Form(None),
+    project_manager_name: str = Form(""),
+    vendor_name: str = Form(""),
+    vendor_invoice_no: str = Form(""),
+    remarks: str = Form(""),
+    submitted_by_id: Optional[str] = Form(None),
+    submitted_by_name: str = Form(""),
     file: UploadFile = File(...),
     db: Session = Depends(get_db)
 ):
@@ -2952,7 +3161,17 @@ async def submit_employee_expense_claim(
         logger.error(f"Cloudinary Upload Failed: {str(e)}")
         raise HTTPException(status_code=500, detail="Failed to upload receipt to cloud storage.")
 
-    is_billable = is_billable_to_client.lower() == 'true'
+    is_billable = str(is_billable_to_client).lower() == 'true'
+    pm_id_int = int(assigned_pm_id) if assigned_pm_id not in [None, "", "null"] else None
+    sub_id_int = int(submitted_by_id) if submitted_by_id not in [None, "", "null"] else None
+
+    if pm_id_int and not project_manager_name:
+        pm_u = db.query(models.User).filter(models.User.id == pm_id_int).first()
+        if pm_u:
+            project_manager_name = pm_u.name
+
+    # 🎯 Mandatory PM Approval Gate: route to "Pending PM Approval" whenever a PM is assigned (or by default for site claims)
+    initial_status = "Pending PM Approval"
 
     new_claim = models.ExpenseClaim(
         claim_number=claim_number,
@@ -2963,32 +3182,190 @@ async def submit_employee_expense_claim(
         total_amount=total_amount,
         receipt_url=receipt_url,
         is_billable_to_client=is_billable,
-        status="Pending Accounts"
+        status=initial_status
     )
-    
+
+    # Set optional Update #1 fields via ORM if present on models.ExpenseClaim
+    optional_fields = {
+        "expense_type": expense_type or "Employee",
+        "project_name": project_name,
+        "assigned_pm_id": pm_id_int,
+        "project_manager_name": project_manager_name,
+        "vendor_name": vendor_name,
+        "vendor_invoice_no": vendor_invoice_no,
+        "remarks": remarks,
+        "submitted_by_id": sub_id_int,
+        "submitted_by_name": submitted_by_name,
+    }
+    for attr_k, attr_v in optional_fields.items():
+        if hasattr(new_claim, attr_k):
+            setattr(new_claim, attr_k, attr_v)
+
     db.add(new_claim)
     db.commit()
+    db.refresh(new_claim)
+
+    # Also persist via SQL in case models.py hasn't added the new ORM columns yet
+    try:
+        table_name = getattr(models.ExpenseClaim, "__tablename__", "expense_claims")
+        db.execute(
+            text(
+                f"UPDATE {table_name} SET "
+                f"expense_type = :etype, project_name = :pname, assigned_pm_id = :pmid, "
+                f"project_manager_name = :pmname, vendor_name = :vname, vendor_invoice_no = :vinv, "
+                f"remarks = :rem, submitted_by_id = :subid, submitted_by_name = :subname "
+                f"WHERE id = :cid"
+            ),
+            {
+                "etype": expense_type or "Employee",
+                "pname": project_name,
+                "pmid": pm_id_int,
+                "pmname": project_manager_name,
+                "vname": vendor_name,
+                "vinv": vendor_invoice_no,
+                "rem": remarks,
+                "subid": sub_id_int,
+                "subname": submitted_by_name,
+                "cid": new_claim.id,
+            }
+        )
+        db.commit()
+    except Exception as e:
+        db.rollback()
+        logger.warning(f"Optional expense column SQL update skipped: {str(e)}")
+
+    # Notify Project Manager by email
+    if pm_id_int:
+        pm_user = db.query(models.User).filter(models.User.id == pm_id_int).first()
+        if pm_user and pm_user.email:
+            background_tasks.add_task(
+                send_workflow_email,
+                recipient_email=pm_user.email,
+                recipient_name=pm_user.name,
+                subject=f"Action Required: Site {expense_type} Expense {claim_number} Pending PM Approval",
+                ticket_number=claim_number,
+                project_name=project_name or project_code,
+                status="Pending PM Approval"
+            )
     
-    return {"message": "Expense claim submitted successfully.", "claim_number": claim_number}
+    return {"message": "Expense claim submitted to Project Manager for approval.", "claim_number": claim_number}
+
+@app.get("/api/expenses/pending-pm/{pm_id}", response_model=List[dict])
+def get_pending_pm_expense_claims(pm_id: int, db: Session = Depends(get_db)):
+    """Return site employee & vendor expenses awaiting Project Manager approval."""
+    claims = db.query(models.ExpenseClaim).filter(
+        models.ExpenseClaim.status == "Pending PM Approval"
+    ).order_by(models.ExpenseClaim.created_at.desc()).all()
+
+    pm_projects = {
+        r[0] for r in db.query(models.MaterialTicket.project_code).filter(
+            models.MaterialTicket.assigned_project_manager_id == pm_id
+        ).distinct().all() if r[0]
+    }
+
+    result = []
+    for c in claims:
+        serialized = serialize_expense_claim(db, c)
+        c_pm_id = serialized.get("assigned_pm_id")
+        if c_pm_id is None:
+            # Unassigned legacy claim: show if project belongs to this PM or show to any PM
+            if not pm_projects or c.project_code in pm_projects:
+                result.append(serialized)
+        elif int(c_pm_id) == int(pm_id):
+            result.append(serialized)
+
+    return result
+
+class PMExpenseActionPayload(BaseModel):
+    action: str  # "Approve" or "Reject"
+    pm_id: Optional[int] = None
+    pm_name: Optional[str] = "Project Manager"
+    pm_remarks: Optional[str] = ""
+    is_billable_to_client: Optional[bool] = None
+
+@app.put("/api/expenses/{claim_id}/pm-action")
+def process_pm_expense_action(
+    claim_id: int,
+    payload: PMExpenseActionPayload,
+    background_tasks: BackgroundTasks,
+    db: Session = Depends(get_db)
+):
+    claim = db.query(models.ExpenseClaim).filter(models.ExpenseClaim.id == claim_id).first()
+    if not claim:
+        raise HTTPException(status_code=404, detail="Expense claim not found.")
+
+    if payload.is_billable_to_client is not None:
+        claim.is_billable_to_client = payload.is_billable_to_client
+
+    now_ist = get_ist_time()
+
+    if payload.action == "Approve":
+        claim.status = "Pending Accounts"
+        msg = f"Claim {claim.claim_number} approved by PM and routed to Accounts Desk."
+    elif payload.action == "Reject":
+        claim.status = "Rejected by PM"
+        msg = f"Claim {claim.claim_number} rejected by PM."
+    else:
+        raise HTTPException(status_code=400, detail="Invalid PM action. Must be 'Approve' or 'Reject'.")
+
+    if hasattr(claim, "pm_remarks"):
+        claim.pm_remarks = payload.pm_remarks
+    if hasattr(claim, "pm_approved_at"):
+        claim.pm_approved_at = now_ist
+    if payload.pm_name and hasattr(claim, "project_manager_name"):
+        claim.project_manager_name = payload.pm_name
+
+    db.commit()
+
+    try:
+        table_name = getattr(models.ExpenseClaim, "__tablename__", "expense_claims")
+        db.execute(
+            text(
+                f"UPDATE {table_name} SET pm_remarks = :pmrem, pm_approved_at = :pmat, "
+                f"project_manager_name = COALESCE(NULLIF(:pmname, ''), project_manager_name) "
+                f"WHERE id = :cid"
+            ),
+            {
+                "pmrem": payload.pm_remarks or "",
+                "pmat": now_ist,
+                "pmname": payload.pm_name or "",
+                "cid": claim.id
+            }
+        )
+        db.commit()
+    except Exception:
+        db.rollback()
+
+    meta = resolve_expense_metadata(db, claim)
+
+    if payload.action == "Approve":
+        accounts_users = db.query(models.User).filter(
+            models.User.role.in_(["Accounts Executive", "Accounts", "Finance Manager"]),
+            models.User.is_active == True
+        ).all()
+        for acc in accounts_users:
+            if acc.email:
+                background_tasks.add_task(
+                    send_workflow_email,
+                    recipient_email=acc.email,
+                    recipient_name=acc.name,
+                    subject=f"Disbursement Required: PM Approved Site Expense {claim.claim_number}",
+                    ticket_number=claim.claim_number,
+                    project_name=meta["project_name"] or claim.project_code,
+                    status="Pending Accounts"
+                )
+
+    return {"message": msg, "status": claim.status}
 
 @app.get("/api/expenses/pending-accounts", response_model=List[dict])
 def get_pending_expense_claims(db: Session = Depends(get_db)):
-    claims = db.query(models.ExpenseClaim).filter(models.ExpenseClaim.status == "Pending Accounts").order_by(models.ExpenseClaim.created_at.desc()).all()
-    return [{
-        "id": c.id,
-        "claim_number": c.claim_number,
-        "project_code": c.project_code,
-        "emp_code": c.emp_code,
-        "emp_name": c.emp_name,
-        "expense_category": c.expense_category,
-        "total_amount": float(c.total_amount),
-        "receipt_url": c.receipt_url,
-        "is_billable_to_client": c.is_billable_to_client,
-        "created_at": c.created_at.strftime('%d-%b-%Y')
-    } for c in claims]
+    claims = db.query(models.ExpenseClaim).filter(
+        models.ExpenseClaim.status == "Pending Accounts"
+    ).order_by(models.ExpenseClaim.created_at.desc()).all()
+    return [serialize_expense_claim(db, c) for c in claims]
 
 class PayExpensePayload(BaseModel):
-    neft_utr: str
+    neft_utr: Optional[str] = ""
 
 @app.put("/api/expenses/{claim_id}/pay")
 def mark_expense_as_paid(claim_id: int, payload: PayExpensePayload, db: Session = Depends(get_db)):
@@ -2996,48 +3373,94 @@ def mark_expense_as_paid(claim_id: int, payload: PayExpensePayload, db: Session 
     if not claim:
         raise HTTPException(status_code=404, detail="Expense claim not found.")
         
-    claim.neft_utr = payload.neft_utr
+    final_utr = payload.neft_utr.strip() if payload.neft_utr and payload.neft_utr.strip() else "DISBURSED-PENDING-UTR"
+    claim.neft_utr = final_utr
     claim.status = "Paid to Employee"
     claim.paid_at = get_ist_time()
     
     db.commit()
-    return {"message": f"Claim {claim.claim_number} successfully marked as Paid via NEFT: {payload.neft_utr}."}
+    return {"message": f"Claim {claim.claim_number} successfully marked as Disbursed ({final_utr})."}
 
 @app.get("/api/expenses/invoice-queue", response_model=dict)
-def get_invoice_and_recovery_queues(db: Session = Depends(get_db)):
-    # 1. Paid to employee, but not yet invoiced to client
+def get_invoice_and_recovery_queues(
+    user_id: Optional[int] = None,
+    user_role: Optional[str] = None,
+    db: Session = Depends(get_db)
+):
+    """
+    Client Invoice & Recovery Ledger:
+    - Project Manager only sees claims belonging to their own projects.
+    - Invoice Team, Accounts, Purchase, Director, and Admin see all claims.
+    """
     pending_invoicing = db.query(models.ExpenseClaim).filter(
         models.ExpenseClaim.status == "Paid to Employee",
         models.ExpenseClaim.is_billable_to_client == True
     ).order_by(models.ExpenseClaim.paid_at.desc()).all()
     
-    # 2. Invoiced to client, but funds not yet recovered
     pending_recovery = db.query(models.ExpenseClaim).filter(
         models.ExpenseClaim.status == "Invoiced to Client",
         models.ExpenseClaim.is_billable_to_client == True,
         models.ExpenseClaim.is_recovered == False
     ).order_by(models.ExpenseClaim.invoiced_at.desc()).all()
 
-    def format_claim(c):
-        return {
-            "id": c.id,
-            "claim_number": c.claim_number,
-            "project_code": c.project_code,
-            "emp_code": c.emp_code,
-            "emp_name": c.emp_name,
-            "expense_category": c.expense_category,
-            "total_amount": float(c.total_amount),
-            "receipt_url": c.receipt_url,
-            "neft_utr": c.neft_utr,
-            "client_invoice_no": c.client_invoice_no,
-            "paid_date": c.paid_at.strftime('%d-%b-%Y') if c.paid_at else "N/A",
-            "invoiced_date": c.invoiced_at.strftime('%d-%b-%Y') if c.invoiced_at else "N/A"
+    pm_projects = set()
+    if user_role == "Project Manager" and user_id:
+        pm_projects = {
+            r[0] for r in db.query(models.MaterialTicket.project_code).filter(
+                models.MaterialTicket.assigned_project_manager_id == user_id
+            ).distinct().all() if r[0]
         }
 
+    def allow_for_user(serialized_claim):
+        if user_role == "Project Manager" and user_id:
+            return (
+                serialized_claim.get("assigned_pm_id") == user_id
+                or serialized_claim.get("project_code") in pm_projects
+            )
+        return True
+
+    inv_list = []
+    for c in pending_invoicing:
+        sc = serialize_expense_claim(db, c)
+        if allow_for_user(sc):
+            inv_list.append(sc)
+
+    rec_list = []
+    for c in pending_recovery:
+        sc = serialize_expense_claim(db, c)
+        if allow_for_user(sc):
+            rec_list.append(sc)
+
     return {
-        "pending_invoicing": [format_claim(c) for c in pending_invoicing],
-        "pending_recovery": [format_claim(c) for c in pending_recovery]
+        "pending_invoicing": inv_list,
+        "pending_recovery": rec_list
     }
+
+@app.get("/api/expenses/all", response_model=List[dict])
+def get_all_expense_claims_for_ledger(
+    user_id: Optional[int] = None,
+    user_role: Optional[str] = None,
+    db: Session = Depends(get_db)
+):
+    """Full expense ledger endpoint for Master PO Ledger & Corporate Reimbursement Excel Export."""
+    claims = db.query(models.ExpenseClaim).order_by(models.ExpenseClaim.created_at.desc()).all()
+    pm_projects = set()
+    if user_role == "Project Manager" and user_id:
+        pm_projects = {
+            r[0] for r in db.query(models.MaterialTicket.project_code).filter(
+                models.MaterialTicket.assigned_project_manager_id == user_id
+            ).distinct().all() if r[0]
+        }
+
+    result = []
+    for c in claims:
+        sc = serialize_expense_claim(db, c)
+        if user_role == "Project Manager" and user_id:
+            if sc.get("assigned_pm_id") == user_id or sc.get("project_code") in pm_projects:
+                result.append(sc)
+        else:
+            result.append(sc)
+    return result
 
 class GenerateClientInvoicePayload(BaseModel):
     client_invoice_no: str
@@ -3085,9 +3508,7 @@ def check_upcoming_lease_billings():
                 models.Quotation.billing_trigger_date == target_day,
                 models.MaterialTicket.status.notin_(["Contract Terminated & Closed", "Rejected", "Closed / Completed"])
             ).all()
-
         accounts_users = db.query(models.User).filter(models.User.role.in_(["Accounts Executive", "Finance Manager"]), models.User.is_active == True).all()
-
         for po, ticket, quote in upcoming_billings:
             pm = db.query(models.User).filter(models.User.id == ticket.assigned_project_manager_id).first()
             recipients = accounts_users + ([pm] if pm else [])
@@ -3102,7 +3523,6 @@ def check_upcoming_lease_billings():
                         project_name=ticket.project_name,
                         status="Action Required: Renew or Process Payment"
                     )
-
         # 2. Check for Hard Contract Expiry 3 days out
         target_expiry_date = today + timedelta(days=3)
         expiring_contracts = db.query(models.PurchaseOrder, models.MaterialTicket, models.Quotation)\
@@ -3114,7 +3534,6 @@ def check_upcoming_lease_billings():
                 models.Quotation.contract_end_date == target_expiry_date,
                 models.MaterialTicket.status.notin_(["Contract Terminated & Closed", "Rejected"])
             ).all()
-
         for po, ticket, quote in expiring_contracts:
             pm = db.query(models.User).filter(models.User.id == ticket.assigned_project_manager_id).first()
             if pm and pm.email:
@@ -3126,20 +3545,20 @@ def check_upcoming_lease_billings():
                     project_name=ticket.project_name,
                     status="URGENT: Review Renewal Options"
                 )
-
     except Exception as e:
         logger.error(f"Automated Lease Check Failed: {str(e)}")
     finally:
         db.close()
 
-# Start the Background Scheduler when FastAPI boots up
+# Start Schema Auto-Migration & Background Scheduler when FastAPI boots up
 @app.on_event("startup")
 def start_scheduler():
+    ensure_expense_claim_columns()
     scheduler = BackgroundScheduler()
     # Runs once a day at 9:00 AM IST
     scheduler.add_job(check_upcoming_lease_billings, 'cron', hour=9, minute=0)
     scheduler.start()
-    logger.info("Aarvi Encon APScheduler for Lease Notifications started successfully.")
+    logger.info("Aarvi Encon APScheduler & Schema Check started successfully.")
 
 # --- SYSTEM HEALTH ROUTER ---
 @app.get("/")

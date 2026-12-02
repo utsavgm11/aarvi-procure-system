@@ -4,7 +4,7 @@ import axios from 'axios';
 import { 
   Plus, Trash2, Send, Clock, FileSpreadsheet, CheckCircle2, 
   MessageSquare, Check, AlertTriangle, FileText, CheckCircle, 
-  Truck, UploadCloud, X, AlertOctagon, ShieldAlert, FileOutput
+  Truck, UploadCloud, X, AlertOctagon, ShieldAlert, FileOutput, Building2, User
 } from 'lucide-react';
 import { Card, Input, Button, StatusBadge } from './ui/SharedUI'; 
 
@@ -16,7 +16,6 @@ export default function SiteCoordinatorDashboard() {
   const currentUserId = activeUser.id;
   const currentUserName = activeUser.name;
   const currentUserRole = activeUser.role;
-
   const [activeTab, setActiveTab] = useState('new_request'); 
   
   // New Request Form States
@@ -31,14 +30,21 @@ export default function SiteCoordinatorDashboard() {
   const [projectManagerId, setProjectManagerId] = useState('');
   const [items, setItems] = useState([{ product_description: '', make_brand: '', quantity: 1, purpose: '', item_type: 'Consumable' }]);
   
-  // 🎯 NEW: Employee Expense Claim States
+  // 🎯 UPDATED: Employee & Vendor Site Expense Claim States (Routed via PM)
+  const [expenseType, setExpenseType] = useState('Employee'); // 'Employee' or 'Vendor'
+  const [expenseProjectCode, setExpenseProjectCode] = useState('');
+  const [expenseProjectName, setExpenseProjectName] = useState('');
+  const [expensePmId, setExpensePmId] = useState('');
   const [claimEmpCode, setClaimEmpCode] = useState('');
   const [claimEmpName, setClaimEmpName] = useState('');
+  const [vendorName, setVendorName] = useState('');
+  const [vendorInvoiceNo, setVendorInvoiceNo] = useState('');
   const [claimCategory, setClaimCategory] = useState('Daily Allowance');
   const [claimAmount, setClaimAmount] = useState('');
+  const [claimRemarks, setClaimRemarks] = useState('');
   const [claimIsBillable, setClaimIsBillable] = useState(false);
   const [claimFile, setClaimFile] = useState(null);
-
+  
   const [loading, setLoading] = useState(false);
   const [alert, setAlert] = useState(null);
   
@@ -73,7 +79,6 @@ export default function SiteCoordinatorDashboard() {
         if (matRes.data && matRes.data.length > 0) {
             setDynamicMaterialTypes(matRes.data);
         }
-
         // 🎯 FIX: Fetch Registered Projects for Dropdown Validation
         const projRes = await axios.get(`${API_BASE_URL}/projects`);
         if (projRes.data && projRes.data.length > 0) {
@@ -166,7 +171,6 @@ export default function SiteCoordinatorDashboard() {
 
   const addRow = () => setItems([...items, { product_description: '', make_brand: '', quantity: 1, purpose: '', item_type: 'Consumable' }]);
   const removeRow = (index) => items.length > 1 && setItems(items.filter((_, i) => i !== index));
-
   const handleItemChange = (index, field, value) => {
     const newItems = [...items];
     newItems[index][field] = value;
@@ -196,49 +200,87 @@ export default function SiteCoordinatorDashboard() {
     finally { setLoading(false); }
   };
 
-  // 🎯 NEW: SUBMIT EMPLOYEE EXPENSE CLAIM HANDLER
+  // 🎯 UPDATED: SUBMIT EMPLOYEE OR VENDOR SITE EXPENSE CLAIM (ROUTED TO PROJECT MANAGER FIRST)
   const handleExpenseSubmit = async (e) => {
     e.preventDefault();
-    if (!projectCode || !claimEmpCode || !claimEmpName || !claimAmount || !claimFile) {
-        return setAlert({ type: 'error', message: 'All fields including the receipt file are required.' });
+
+    if (!expenseProjectCode || !expenseProjectName || !expensePmId || !claimAmount || !claimFile) {
+      return setAlert({ type: 'error', message: 'Project Code, Project Name, Project Manager, Amount, and Receipt File are required.' });
+    }
+
+    if (expenseType === 'Employee' && (!claimEmpCode || !claimEmpName)) {
+      return setAlert({ type: 'error', message: 'Employee Code and Employee Name are required for Employee Expenses.' });
+    }
+
+    if (expenseType === 'Vendor' && (!vendorName || !vendorInvoiceNo)) {
+      return setAlert({ type: 'error', message: 'Vendor Name and Vendor Bill/Invoice Number are required for Vendor Expenses.' });
     }
 
     setLoading(true);
     setAlert(null);
     
+    const selectedPmObj = projectManagers.find(pm => String(pm.id) === String(expensePmId));
     const formData = new FormData();
-    formData.append('project_code', projectCode);
-    formData.append('emp_code', claimEmpCode);
-    formData.append('emp_name', claimEmpName);
+
+    formData.append('expense_type', expenseType);
+    formData.append('project_code', expenseProjectCode);
+    formData.append('project_name', expenseProjectName);
+    formData.append('assigned_pm_id', expensePmId);
+    formData.append('project_manager_name', selectedPmObj ? selectedPmObj.name : '');
+    formData.append('submitted_by_id', currentUserId || '');
+    formData.append('submitted_by_name', currentUserName || 'Site Coordinator');
+
+    if (expenseType === 'Vendor') {
+      // Populate both dedicated vendor fields and backward-compatible emp_code/emp_name fallbacks
+      formData.append('vendor_name', vendorName);
+      formData.append('vendor_invoice_no', vendorInvoiceNo);
+      formData.append('emp_code', `VND-${vendorInvoiceNo}`);
+      formData.append('emp_name', vendorName);
+    } else {
+      formData.append('emp_code', claimEmpCode);
+      formData.append('emp_name', claimEmpName);
+      formData.append('vendor_name', '');
+      formData.append('vendor_invoice_no', '');
+    }
+
     formData.append('expense_category', claimCategory);
     formData.append('total_amount', parseFloat(claimAmount));
+    formData.append('remarks', claimRemarks || '');
     formData.append('is_billable_to_client', claimIsBillable);
     formData.append('file', claimFile);
 
     try {
-        const response = await axios.post(`${API_BASE_URL}/expenses/submit`, formData, {
-            headers: { 'Content-Type': 'multipart/form-data' }
-        });
-        
-        setAlert({ type: 'success', message: `Expense Claim ${response.data.claim_number} submitted to Accounts Desk.` });
-        
-        // Reset form
-        setProjectCode('');
-        setProjectName('');
-        setClaimEmpCode('');
-        setClaimEmpName('');
-        setClaimCategory('Daily Allowance');
-        setClaimAmount('');
-        setClaimIsBillable(false);
-        setClaimFile(null);
-        
-        // Reset file input visually
-        document.getElementById('expenseFileInput').value = '';
-        
+      const response = await axios.post(`${API_BASE_URL}/expenses/submit`, formData, {
+        headers: { 'Content-Type': 'multipart/form-data' }
+      });
+      
+      setAlert({ 
+        type: 'success', 
+        message: `${expenseType} Expense ${response.data.claim_number} submitted for Project Manager approval!` 
+      });
+      
+      // Reset form
+      setExpenseProjectCode('');
+      setExpenseProjectName('');
+      setExpensePmId('');
+      setClaimEmpCode('');
+      setClaimEmpName('');
+      setVendorName('');
+      setVendorInvoiceNo('');
+      setClaimCategory(expenseType === 'Vendor' ? 'Vendor Spot Bill' : 'Daily Allowance');
+      setClaimAmount('');
+      setClaimRemarks('');
+      setClaimIsBillable(false);
+      setClaimFile(null);
+      
+      // Reset file input visually
+      const fileInputEl = document.getElementById('expenseFileInput');
+      if (fileInputEl) fileInputEl.value = '';
+      
     } catch (error) {
-        setAlert({ type: 'error', message: error.response?.data?.detail || 'Failed to submit expense claim.' });
+      setAlert({ type: 'error', message: error.response?.data?.detail || 'Failed to submit expense claim.' });
     } finally {
-        setLoading(false);
+      setLoading(false);
     }
   };
 
@@ -311,7 +353,6 @@ export default function SiteCoordinatorDashboard() {
       <datalist id="dynamic-material-types">
         {dynamicMaterialTypes.map((type, idx) => <option key={idx} value={type} />)}
       </datalist>
-
       {/* 🎯 FIX: Validated Project Code Datalist */}
       <datalist id="registered-projects-list">
         {registeredProjects.map((p, idx) => (
@@ -322,13 +363,13 @@ export default function SiteCoordinatorDashboard() {
       <div className="flex flex-col lg:flex-row justify-between items-start lg:items-center border-b border-slate-200 pb-5 gap-4">
         <div>
           <h1 className="text-xl md:text-2xl font-extrabold text-[#2c2a57] tracking-tight">Site Coordinator Workspace</h1>
-          <p className="text-xs md:text-sm text-slate-500 font-medium">Raise requests, track material pipelines, and submit employee claims.</p>
+          <p className="text-xs md:text-sm text-slate-500 font-medium">Raise requests, track material pipelines, and submit employee or vendor claims.</p>
         </div>
         <div className="w-full lg:w-auto overflow-x-auto pb-1 lg:pb-0">
           <div className="flex gap-1.5 bg-slate-100 p-1.5 rounded-xl border border-slate-200 w-max min-w-full">
             <Button variant={activeTab === 'new_request' ? 'primary' : 'ghost'} onClick={() => setActiveTab('new_request')} className="text-[11px] md:text-xs py-2 px-3 whitespace-nowrap flex-1">New Material Request</Button>
             
-            {/* 🎯 NEW TAB: Employee Expense Claims */}
+            {/* 🎯 UPDATED TAB: Employee & Vendor Expense Claims */}
             <Button variant={activeTab === 'expense_claim' ? 'primary' : 'ghost'} onClick={() => setActiveTab('expense_claim')} className="text-[11px] md:text-xs py-2 px-3 whitespace-nowrap flex-1 border border-transparent">
               <FileOutput size={14} className="mr-1.5 hidden sm:inline" /> Submit Expense Claim
             </Button>
@@ -368,7 +409,6 @@ export default function SiteCoordinatorDashboard() {
                   className="w-full bg-slate-50 border border-slate-200 rounded-xl px-4 py-2.5 text-xs md:text-sm font-semibold text-[#2c2a57] outline-none focus:bg-white focus:border-[#2c2a57] transition-all"
                 />
               </div>
-
               <Input label="Project Name *" required value={projectName} onChange={e => setProjectName(e.target.value)} placeholder="e.g. Jamnagar Plant Block C" />
             </div>
             
@@ -453,46 +493,119 @@ export default function SiteCoordinatorDashboard() {
         </form>
       )}
 
-      {/* 🎯 NEW VIEW: EMPLOYEE EXPENSE CLAIM FORM */}
+      {/* 🎯 UPDATED VIEW: EMPLOYEE & VENDOR SITE EXPENSE CLAIM FORM */}
       {activeTab === 'expense_claim' && (
         <form onSubmit={handleExpenseSubmit} className="space-y-6 max-w-3xl mx-auto animate-in fade-in duration-300">
           <Card className="overflow-hidden border-indigo-200 shadow-md">
-            <div className="p-5 bg-indigo-600 text-white flex items-center gap-3">
-              <div className="p-2 bg-white/20 rounded-lg">
-                <FileOutput size={20} className="text-indigo-100" />
+            <div className={`p-5 text-white flex flex-col sm:flex-row sm:items-center justify-between gap-4 transition-colors ${expenseType === 'Vendor' ? 'bg-[#2c2a57]' : 'bg-indigo-600'}`}>
+              <div className="flex items-center gap-3">
+                <div className="p-2 bg-white/20 rounded-lg">
+                  {expenseType === 'Vendor' ? <Building2 size={20} className="text-emerald-300" /> : <FileOutput size={20} className="text-indigo-100" />}
+                </div>
+                <div>
+                  <h2 className="text-lg font-black tracking-wide">
+                    {expenseType === 'Vendor' ? 'Submit Site Vendor Expense' : 'Submit Employee Expense Claim'}
+                  </h2>
+                  <p className="text-white/80 text-xs mt-0.5">
+                    Routed to your Project Manager for verification before Accounts payout & client recovery.
+                  </p>
+                </div>
               </div>
-              <div>
-                <h2 className="text-lg font-black tracking-wide">Submit Employee Expense Claim</h2>
-                <p className="text-indigo-200 text-xs mt-0.5">Upload bills for immediate reimbursement routing to Accounts & Invoice Desk.</p>
+
+              {/* EXPENSE TYPE TOGGLE */}
+              <div className="flex bg-black/20 p-1 rounded-xl shrink-0">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setExpenseType('Employee');
+                    setClaimCategory('Daily Allowance');
+                  }}
+                  className={`px-3 py-1.5 rounded-lg text-xs font-bold flex items-center gap-1.5 transition-all ${
+                    expenseType === 'Employee' ? 'bg-white text-indigo-700 shadow-sm' : 'text-white/80 hover:text-white'
+                  }`}
+                >
+                  <User size={13} /> Employee Expense
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setExpenseType('Vendor');
+                    setClaimCategory('Vendor Spot Bill');
+                  }}
+                  className={`px-3 py-1.5 rounded-lg text-xs font-bold flex items-center gap-1.5 transition-all ${
+                    expenseType === 'Vendor' ? 'bg-emerald-500 text-white shadow-sm' : 'text-white/80 hover:text-white'
+                  }`}
+                >
+                  <Building2 size={13} /> Vendor Expense
+                </button>
               </div>
             </div>
             
             <div className="p-6 space-y-6 bg-white">
+              {/* SECTION 1: PROJECT, PM & CLAIMANT/VENDOR DETAILS */}
               <div className="bg-slate-50 p-4 rounded-xl border border-slate-200 space-y-4">
-                <h3 className="text-[10px] font-black uppercase text-slate-400 tracking-widest border-b border-slate-200 pb-2">1. Project & Employee Identification</h3>
+                <h3 className="text-[10px] font-black uppercase text-slate-400 tracking-widest border-b border-slate-200 pb-2">
+                  1. Project, Approving PM & {expenseType === 'Vendor' ? 'Vendor' : 'Employee'} Identification
+                </h3>
                 
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                  {/* 🎯 FIX: Validated Project Input */}
-                  <div className="flex flex-col space-y-1 sm:col-span-2">
+                  <div className="flex flex-col space-y-1">
                     <label className="text-[10px] md:text-[11px] font-bold text-slate-500 uppercase tracking-wider">Project Code *</label>
                     <input 
                       list="registered-projects-list"
                       required
-                      value={projectCode}
+                      value={expenseProjectCode}
                       onChange={e => {
                         const val = e.target.value;
-                        setProjectCode(val);
+                        setExpenseProjectCode(val);
+                        const match = registeredProjects.find(p => p.project_code === val);
+                        if (match) setExpenseProjectName(match.project_name);
                       }}
                       placeholder="Type or select Project Code..."
                       className="w-full bg-white border border-slate-200 rounded-xl px-4 py-2.5 text-xs md:text-sm font-semibold text-[#2c2a57] outline-none focus:border-indigo-400 transition-all shadow-3xs"
                     />
                   </div>
 
-                  <Input label="Employee Code *" required value={claimEmpCode} onChange={e => setClaimEmpCode(e.target.value)} placeholder="e.g. EMP-1045" />
-                  <Input label="Employee Name *" required value={claimEmpName} onChange={e => setClaimEmpName(e.target.value)} placeholder="e.g. John Doe" />
+                  <Input 
+                    label="Project Name *" 
+                    required 
+                    value={expenseProjectName} 
+                    onChange={e => setExpenseProjectName(e.target.value)} 
+                    placeholder="e.g. Jamnagar Plant Block C" 
+                  />
+
+                  <div className="flex flex-col space-y-1.5 sm:col-span-2">
+                    <label className="text-[10px] md:text-[11px] font-bold text-rose-700 uppercase tracking-wider">
+                      Assign Project Manager (Approval Gate) *
+                    </label>
+                    <select 
+                      required 
+                      value={expensePmId} 
+                      onChange={e => setExpensePmId(e.target.value)} 
+                      className="w-full bg-rose-50/40 border border-rose-200 rounded-xl px-4 py-2.5 text-xs md:text-sm font-semibold text-slate-800 focus:bg-white focus:border-rose-400 outline-none transition-all"
+                    >
+                      <option value="">-- Select Approving Project Manager --</option>
+                      {projectManagers.map(pm => (
+                        <option key={pm.id} value={pm.id}>{pm.name} ({pm.empcode})</option>
+                      ))}
+                    </select>
+                  </div>
+
+                  {expenseType === 'Employee' ? (
+                    <>
+                      <Input label="Employee Code *" required value={claimEmpCode} onChange={e => setClaimEmpCode(e.target.value)} placeholder="e.g. EMP-1045" />
+                      <Input label="Employee Name *" required value={claimEmpName} onChange={e => setClaimEmpName(e.target.value)} placeholder="e.g. John Doe" />
+                    </>
+                  ) : (
+                    <>
+                      <Input label="Vendor / Supplier Name *" required value={vendorName} onChange={e => setVendorName(e.target.value)} placeholder="e.g. Shree Sai Hardware & Tools" />
+                      <Input label="Vendor Bill / Invoice No. *" required value={vendorInvoiceNo} onChange={e => setVendorInvoiceNo(e.target.value)} placeholder="e.g. INV-2026-089" />
+                    </>
+                  )}
                 </div>
               </div>
 
+              {/* SECTION 2: EXPENSE DETAILS & RECEIPT */}
               <div className="bg-slate-50 p-4 rounded-xl border border-slate-200 space-y-4">
                 <h3 className="text-[10px] font-black uppercase text-slate-400 tracking-widest border-b border-slate-200 pb-2">2. Expense Details & Receipt</h3>
                 
@@ -500,18 +613,37 @@ export default function SiteCoordinatorDashboard() {
                   <div className="flex flex-col space-y-1.5">
                     <label className="text-[10px] md:text-[11px] font-bold text-slate-500 uppercase tracking-wider">Expense Category *</label>
                     <select required value={claimCategory} onChange={e => setClaimCategory(e.target.value)} className="w-full bg-white border border-slate-200 rounded-xl px-4 py-2.5 text-xs md:text-sm font-semibold text-slate-700 outline-none focus:border-indigo-400 transition-all shadow-3xs">
-                      <option value="Daily Allowance">Daily Allowance (DA)</option>
-                      <option value="Transport">Travel & Transport</option>
-                      <option value="Food">Food & Catering</option>
-                      <option value="Material Purchase">Emergency Material Purchase</option>
-                      <option value="Other">Other Expenses</option>
+                      {expenseType === 'Employee' ? (
+                        <>
+                          <option value="Daily Allowance">Daily Allowance (DA)</option>
+                          <option value="Transport">Travel & Transport</option>
+                          <option value="Food">Food & Catering</option>
+                          <option value="Material Purchase">Emergency Material Purchase</option>
+                          <option value="Other">Other Expenses</option>
+                        </>
+                      ) : (
+                        <>
+                          <option value="Vendor Spot Bill">Vendor Spot Bill / Local Purchase</option>
+                          <option value="Site Services">Urgent Site Services / Repair</option>
+                          <option value="Transport">Site Logistics / Transport Hire</option>
+                          <option value="Accommodation">Room / Guest House Utility Bill</option>
+                          <option value="Other Vendor Expense">Other Vendor Expense</option>
+                        </>
+                      )}
                     </select>
                   </div>
                   <Input label="Total Amount Claimed (₹) *" type="number" required value={claimAmount} onChange={e => setClaimAmount(e.target.value)} placeholder="e.g. 1500" />
                 </div>
+
+                <Input 
+                  label="Site Purpose / Expense Notes (Optional)" 
+                  value={claimRemarks} 
+                  onChange={e => setClaimRemarks(e.target.value)} 
+                  placeholder="Brief description of site expense for Project Manager review..." 
+                />
                 
-                <div className="flex flex-col space-y-1.5 pt-2">
-                  <label className="text-[10px] md:text-[11px] font-bold text-slate-500 uppercase tracking-wider">Attach Receipt / Bill Proof (PDF or Image) *</label>
+                <div className="flex flex-col space-y-1.5 pt-1">
+                  <label className="text-[10px] md:text-[11px] font-bold text-slate-500 uppercase tracking-wider">Attach Receipt / Vendor Bill Proof (PDF or Image) *</label>
                   <input 
                     id="expenseFileInput"
                     type="file" 
@@ -523,6 +655,7 @@ export default function SiteCoordinatorDashboard() {
                 </div>
               </div>
 
+              {/* SECTION 3: CLIENT BILLING CONFIGURATION */}
               <div className="bg-amber-50/50 p-4 rounded-xl border border-amber-200 space-y-3">
                 <h3 className="text-[10px] font-black uppercase text-amber-600 tracking-widest border-b border-amber-200 pb-2">3. Client Billing Configuration</h3>
                 
@@ -539,22 +672,21 @@ export default function SiteCoordinatorDashboard() {
                   </div>
                   <div>
                     <span className={`text-sm font-bold block ${claimIsBillable ? 'text-[#0b9c54]' : 'text-slate-600'}`}>
-                      {claimIsBillable ? "YES, Billable to Client" : "NO, Company Cost"}
+                      {claimIsBillable ? "YES, Billable to Client (Reimbursable)" : "NO, Company Cost"}
                     </span>
                     <span className="text-[10px] text-slate-500 font-medium leading-tight block mt-0.5">
                       {claimIsBillable 
-                        ? "This will route to Accounts for payout, then to the Invoice Desk for client recovery." 
-                        : "This will only route to Accounts for payout and close the loop (Internal Cost)."}
+                        ? "Routes to Project Manager -> Accounts for payout -> Invoice & Recovery Desk for client billing." 
+                        : "Routes to Project Manager -> Accounts for payout and closes as an internal project cost."}
                     </span>
                   </div>
                 </label>
               </div>
-
             </div>
             
             <div className="p-5 bg-slate-50 border-t border-slate-200 flex justify-end">
-              <Button type="submit" variant="primary" disabled={loading} className="w-full sm:w-auto px-8 py-3 text-xs shadow-md bg-indigo-600 hover:bg-indigo-700">
-                {loading ? "Uploading..." : "Submit Claim for Reimbursement"}
+              <Button type="submit" variant="primary" disabled={loading} className={`w-full sm:w-auto px-8 py-3 text-xs shadow-md ${expenseType === 'Vendor' ? 'bg-[#2c2a57] hover:bg-slate-800' : 'bg-indigo-600 hover:bg-indigo-700'}`}>
+                {loading ? "Uploading..." : `Submit ${expenseType} Expense to PM`}
               </Button>
             </div>
           </Card>
