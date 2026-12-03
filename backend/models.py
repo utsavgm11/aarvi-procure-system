@@ -315,3 +315,20 @@ class RateContractDrawdown(Base):
 
     created_by = Column(String(255), nullable=True)
     created_at = Column(DateTime, default=get_ist_time)
+
+
+# =====================================================================
+# 🎯 UPDATE #4: PERSISTENT IN-APP NOTIFICATIONS (PAYMENT & SYSTEM ALERTS)
+# =====================================================================
+class SystemNotification(Base):
+    __tablename__ = "system_notifications"
+
+    id = Column(Integer, primary_key=True, index=True, autoincrement=True)
+    user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    notif_type = Column(String(50), default="payment")  # "payment", "info", "alert", "action", "critical"
+    title = Column(String(255), nullable=True)
+    message = Column(Text, nullable=False)
+    reference_no = Column(String(100), nullable=True, index=True)
+    link = Column(String(255), nullable=True)
+    is_read = Column(Boolean, default=False, index=True)
+    created_at = Column(DateTime, default=get_ist_time)

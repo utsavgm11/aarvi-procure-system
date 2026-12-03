@@ -62,6 +62,7 @@ def get_ist_time():
 # 🎯 SAFE SCHEMA AUTO-MIGRATION (Update #1 + Update #2 + Update #3 Schema)
 # =========================================================================
 def ensure_system_schema():
+
     """Safely creates ARC tables and adds Update #1, #2 & #3 columns without breaking existing data."""
     db = SessionLocal()
     try:
@@ -104,6 +105,21 @@ def ensure_system_schema():
             f"ALTER TABLE {po_table} ADD COLUMN IF NOT EXISTS balance_pm_status VARCHAR(50) DEFAULT 'NONE'",
             f"ALTER TABLE {po_table} ADD COLUMN IF NOT EXISTS balance_invoice_url TEXT",
             f"ALTER TABLE {po_table} ADD COLUMN IF NOT EXISTS balance_remarks TEXT",
+
+            # Update #4: Persistent In-App Notifications Table
+            """
+            CREATE TABLE IF NOT EXISTS system_notifications (
+                id SERIAL PRIMARY KEY,
+                user_id INTEGER NOT NULL,
+                notif_type VARCHAR(50) DEFAULT 'payment',
+                title VARCHAR(255),
+                message TEXT NOT NULL,
+                reference_no VARCHAR(100),
+                link VARCHAR(255),
+                is_read BOOLEAN DEFAULT FALSE,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+            """,
 
             # Update #2: Annual Rate Contracts (ARC) Master Table
             """
@@ -166,6 +182,89 @@ def ensure_system_schema():
         logger.warning(f"Schema check skipped or already up to date: {str(e)}")
     finally:
         db.close()
+
+def get_role_payment_link(role: str) -> str:
+    """Routes each stakeholder role to the right screen when they click a payment alert."""
+    if role == "Site Coordinator":
+        return "/dashboard/raise"
+    if role == "Site Manager":
+        return "/dashboard/vetting"
+    return "/dashboard/po-ledger"
+
+
+def dispatch_payment_notifications(
+    db: Session,
+    background_tasks: BackgroundTasks,
+    recipient_user_ids: List[int],
+    email_subject: str,
+    email_body_sentence: str,
+    bell_message: str,
+    ticket_or_claim_ref: str,
+    project_display: str,
+    status_display: str,
+    payment_details: dict
+):
+    """
+    Deduplicates recipients across Project Manager, Site Manager, Purchase Executive(s),
+    and Site Coordinator/Submitter — saving an in-app bell notification AND queuing a
+    clear, plain-English email for each active user.
+    """
+    clean_ids = list({int(uid) for uid in recipient_user_ids if uid is not None})
+    if not clean_ids:
+        return
+
+    users = db.query(models.User).filter(
+        models.User.id.in_(clean_ids),
+        models.User.is_active == True
+    ).all()
+
+    seen_emails = set()
+    now_ist = get_ist_time()
+
+    for u in users:
+        target_link = get_role_payment_link(u.role)
+
+        # 1. Save persistent in-app bell notification
+        try:
+            db.execute(
+                text("""
+                    INSERT INTO system_notifications (
+                        user_id, notif_type, title, message, reference_no, link, is_read, created_at
+                    ) VALUES (
+                        :uid, 'payment', :title, :msg, :refno, :lnk, FALSE, :cat
+                    )
+                """),
+                {
+                    "uid": u.id,
+                    "title": email_subject,
+                    "msg": bell_message,
+                    "refno": ticket_or_claim_ref,
+                    "lnk": target_link,
+                    "cat": now_ist
+                }
+            )
+        except Exception as e:
+            db.rollback()
+            logger.warning(f"In-app notification insert skipped for user {u.id}: {str(e)}")
+
+        # 2. Queue plain-English payment completion email (deduplicated by email address)
+        if u.email and u.email not in seen_emails:
+            seen_emails.add(u.email)
+            background_tasks.add_task(
+                send_workflow_email,
+                recipient_email=u.email,
+                recipient_name=u.name,
+                subject=email_body_sentence,
+                ticket_number=ticket_or_claim_ref,
+                project_name=project_display,
+                status=status_display,
+                payment_details=payment_details
+            )
+
+    try:
+        db.commit()
+    except Exception:
+        db.rollback()
 
 # Helper to read Update #3 MaterialTicket origin metadata safely even if models.py wasn't reloaded yet
 def get_ticket_origin_meta(db: Session, ticket_obj) -> dict:
@@ -3202,10 +3301,43 @@ def admin_toggle_user_status(email: str, db: Session = Depends(get_db)):
 @app.get("/api/users/{user_id}/notifications", response_model=List[dict])
 def get_user_notifications(user_id: int, db: Session = Depends(get_db)):
     user = db.query(models.User).filter(models.User.id == user_id).first()
-    if not user: return []
+    if not user:
+        return []
         
     notifications = []
+
+    # 🎯 1. Prepend Persistent Unread Payment Completion Alerts (Update #4)
+    try:
+        persisted_rows = db.execute(
+            text("""
+                SELECT id, notif_type, message, link, created_at
+                FROM system_notifications
+                WHERE user_id = :uid AND is_read = FALSE
+                ORDER BY id DESC
+                LIMIT 20
+            """),
+            {"uid": user_id}
+        ).mappings().all()
+
+        for row in persisted_rows:
+            ts_str = ""
+            if row.get("created_at"):
+                raw_dt = row["created_at"]
+                ts_str = raw_dt.strftime("%d-%b %I:%M %p") if hasattr(raw_dt, "strftime") else str(raw_dt)[:16]
+
+            notifications.append({
+                "id": f"sys-notif-{row['id']}",
+                "db_id": row["id"],
+                "type": row.get("notif_type") or "payment",
+                "message": row["message"],
+                "link": row.get("link") or get_role_payment_link(user.role),
+                "timestamp": ts_str
+            })
+    except Exception as e:
+        db.rollback()
+        logger.debug(f"Persistent notification lookup skipped: {str(e)}")
     
+    # 🎯 2. Computed Workflow Action Items (Existing Logic Preserved)
     if user.role == "Site Coordinator":
         queried_tickets = db.query(models.MaterialTicket).filter(
             models.MaterialTicket.coordinator_id == user_id,
@@ -3216,7 +3348,7 @@ def get_user_notifications(user_id: int, db: Session = Depends(get_db)):
                 "id": f"query-{t.ticket_number}",
                 "type": "alert",
                 "message": f"Ticket {t.ticket_number} has a pending query/counter-edit from management.",
-                "link": f"/dashboard/handshake"
+                "link": "/dashboard/handshake"
             })
     elif user.role in ["Site Manager", "Project Manager"]:
         pending_vetting = db.query(models.MaterialTicket).filter(
@@ -3230,7 +3362,7 @@ def get_user_notifications(user_id: int, db: Session = Depends(get_db)):
                 "id": f"vetting-{t.ticket_number}",
                 "type": "action",
                 "message": f"New requisition {t.ticket_number} requires your technical vetting signature.",
-                "link": f"/dashboard/vetting"
+                "link": "/dashboard/vetting"
             })
 
         if user.role == "Project Manager":
@@ -3244,7 +3376,7 @@ def get_user_notifications(user_id: int, db: Session = Depends(get_db)):
                         "id": f"pm-exp-{c.claim_number}",
                         "type": "action",
                         "message": f"Site {meta['expense_type']} Expense {c.claim_number} ({c.project_code}) requires your approval.",
-                        "link": f"/dashboard/management"
+                        "link": "/dashboard/management"
                     })
 
             bal_tickets = db.query(models.MaterialTicket).filter(
@@ -3256,7 +3388,7 @@ def get_user_notifications(user_id: int, db: Session = Depends(get_db)):
                     "id": f"pm-bal-{bt.ticket_number}",
                     "type": "alert",
                     "message": f"Milestone Balance Packet for {bt.ticket_number} ({bt.project_code}) awaits your payment clearance.",
-                    "link": f"/dashboard/management"
+                    "link": "/dashboard/management"
                 })
 
     elif user.role == "Purchase Executive":
@@ -3266,7 +3398,7 @@ def get_user_notifications(user_id: int, db: Session = Depends(get_db)):
                 "id": f"sourcing-{t.ticket_number}",
                 "type": "info",
                 "message": f"Requisition {t.ticket_number} ready in Sourcing Inbox — attach quotes or fulfill via ARC.",
-                "link": f"/dashboard/sourcing"
+                "link": "/dashboard/sourcing"
             })
 
         try:
@@ -3277,7 +3409,7 @@ def get_user_notifications(user_id: int, db: Session = Depends(get_db)):
                         "id": f"milestone-5d-{da['po_number']}",
                         "type": "critical",
                         "message": f"{da['po_number']} pending balance (₹{da['remaining_balance']:,.0f}) due in {da['days_left']} days — send to PM!",
-                        "link": f"/dashboard/sourcing"
+                        "link": "/dashboard/sourcing"
                     })
         except Exception:
             pass
@@ -3289,10 +3421,38 @@ def get_user_notifications(user_id: int, db: Session = Depends(get_db)):
                 "id": f"director-{t.ticket_number}",
                 "type": "critical",
                 "message": f"High-Value Requisition {t.ticket_number} requires absolute executive board sign-off.",
-                "link": f"/dashboard/management"
+                "link": "/dashboard/management"
             })
+
     return notifications
 
+
+@app.put("/api/notifications/{notif_id}/read")
+def mark_single_notification_read(notif_id: int, db: Session = Depends(get_db)):
+    """Marks a single persistent bell notification as read when clicked or dismissed."""
+    try:
+        db.execute(
+            text("UPDATE system_notifications SET is_read = TRUE WHERE id = :nid"),
+            {"nid": notif_id}
+        )
+        db.commit()
+    except Exception:
+        db.rollback()
+    return {"message": "Notification marked as read."}
+
+
+@app.put("/api/users/{user_id}/notifications/read-all")
+def mark_all_user_notifications_read(user_id: int, db: Session = Depends(get_db)):
+    """Clears all persistent bell notifications for a user."""
+    try:
+        db.execute(
+            text("UPDATE system_notifications SET is_read = TRUE WHERE user_id = :uid AND is_read = FALSE"),
+            {"uid": user_id}
+        )
+        db.commit()
+    except Exception:
+        db.rollback()
+    return {"message": "All notifications cleared."}
 # -------------------------------------------------------------------
 # 🎯 LIVE SIDEBAR COUNTS ENDPOINT
 # -------------------------------------------------------------------
@@ -3644,6 +3804,7 @@ async def process_po_disbursement(
         models.Quotation.is_selected == True
     ).all()
     primary_quote = winning_quotes[0] if winning_quotes else None
+    vendor_name = primary_quote.vendor_name if primary_quote else "Vendor"
     is_recurring = getattr(primary_quote, "is_recurring", False) if primary_quote else False
     
     grand_total = float(sum((q.total_amount or 0) for q in winning_quotes)) if winning_quotes else 0.0
@@ -3658,6 +3819,7 @@ async def process_po_disbursement(
 
     ticket = db.query(models.MaterialTicket).filter(models.MaterialTicket.ticket_number == po.ticket_number).first()
 
+    # Safety Guard: Block releasing the 2nd/final milestone balance on non-recurring split POs unless PM approved it
     if (
         not is_recurring
         and previous_disbursed > 0
@@ -3670,7 +3832,10 @@ async def process_po_disbursement(
             detail="Project Manager approval is mandatory before releasing the remaining milestone balance."
         )
     
-    new_total_disbursed = previous_disbursed + float(disbursed_amount) + float(tds_amount)
+    bank_paid_now = float(disbursed_amount or 0.0)
+    tds_now = float(tds_amount or 0.0)
+    cleared_now = bank_paid_now + tds_now
+    new_total_disbursed = previous_disbursed + cleared_now
     po.disbursed_amount = new_total_disbursed
     
     final_utr = utr_no.strip() if utr_no and utr_no.strip() else "DISBURSED-PENDING-UTR"
@@ -3699,8 +3864,9 @@ async def process_po_disbursement(
             logger.error(f"Cloudinary Upload Failed: {str(e)}")
             raise HTTPException(status_code=500, detail="Failed to upload payment receipt to cloud storage.")
     
-    remaining_balance = grand_total - new_total_disbursed
+    remaining_balance = max(0.0, grand_total - new_total_disbursed)
 
+    # Start the independent day counter for remaining milestone balance right when advance is paid
     if previous_disbursed == 0 and remaining_balance > 1.0 and bal_days > 0:
         try:
             start_dt = datetime.strptime(exec_date_str[:10], "%Y-%m-%d").date()
@@ -3733,10 +3899,10 @@ async def process_po_disbursement(
         
         if remaining_balance > 1.0:
             ticket.status = "Delivered - GRN Logged" if is_delivered else "Partially Disbursed"
-            log_msg = f"Partial Payment Ref {final_utr} logged (Bank Transfer: ₹{float(disbursed_amount):,.2f} | TDS Deducted: ₹{float(tds_amount):,.2f}). Total Disbursed: ₹{new_total_disbursed:,.2f} / ₹{grand_total:,.2f}. Outstanding Balance: ₹{remaining_balance:,.2f}."
+            log_msg = f"Partial Payment Ref {final_utr} logged (Bank Transfer: ₹{bank_paid_now:,.2f} | TDS Deducted: ₹{tds_now:,.2f}). Total Disbursed: ₹{new_total_disbursed:,.2f} / ₹{grand_total:,.2f}. Outstanding Balance: ₹{remaining_balance:,.2f}."
         else:
             ticket.status = "Closed / Completed" if is_delivered else "Dispatched"
-            log_msg = f"Final Payment Ref {final_utr} logged (Bank Transfer: ₹{float(disbursed_amount):,.2f} | TDS Deducted: ₹{float(tds_amount):,.2f}). Order 100% Financially Cleared (Total: ₹{new_total_disbursed:,.2f})."
+            log_msg = f"Final Payment Ref {final_utr} logged (Bank Transfer: ₹{bank_paid_now:,.2f} | TDS Deducted: ₹{tds_now:,.2f}). Order 100% Financially Cleared (Total: ₹{new_total_disbursed:,.2f})."
             if is_delivered:
                 log_msg += " Order is fully delivered and paid. Closed / Completed."
             else:
@@ -3751,40 +3917,92 @@ async def process_po_disbursement(
             action_taken=f"Disbursement Logged ({ticket.status})",
             remarks=log_msg
         ))
-        
-        coordinator = db.query(models.User).filter(models.User.id == ticket.coordinator_id).first()
-        if coordinator and coordinator.email:
-            background_tasks.add_task(
-                send_workflow_email,
-                recipient_email=coordinator.email,
-                recipient_name=coordinator.name,
-                subject=f"Disbursement Update: {ticket.ticket_number} ({ticket.status})",
-                ticket_number=ticket.ticket_number,
-                project_name=ticket.project_name,
-                status=ticket.status
+        db.commit()
+
+        # =========================================================================
+        # 🎯 UPDATE #4: SIMPLE, CLEAR EMAILS + BELL ALERTS TO ALL 4 STAKEHOLDERS
+        # (Project Manager, Site Manager, Purchase Executive, Site Coordinator)
+        # =========================================================================
+        project_display = f"{ticket.project_code} — {ticket.project_name}"
+        utr_readable = "UTR Pending" if final_utr == "DISBURSED-PENDING-UTR" else f"UTR: {final_utr}"
+
+        if remaining_balance > 1.0:
+            email_sentence = (
+                f"Accounts has paid ₹{bank_paid_now:,.2f} (Advance / Partial Payment) to {vendor_name} "
+                f"for Order {po_number} ({project_display}). Remaining balance to be paid later: ₹{remaining_balance:,.2f}."
             )
-        
-        purchase_execs = db.query(models.User).filter(models.User.role == "Purchase Executive", models.User.is_active == True).all()
-        for pe in purchase_execs:
-            if pe.email:
-                background_tasks.add_task(
-                    send_workflow_email,
-                    recipient_email=pe.email,
-                    recipient_name=pe.name,
-                    subject=f"Disbursement Update for {ticket.ticket_number}",
-                    ticket_number=ticket.ticket_number,
-                    project_name=ticket.project_name,
-                    status=ticket.status
-                )
-        
-    db.commit()
+            bell_msg = (
+                f"Payment Done: ₹{bank_paid_now:,.0f} paid to {vendor_name} for {po_number} "
+                f"({ticket.project_code}). Pending balance: ₹{remaining_balance:,.0f}."
+            )
+            status_readable = f"Partial Payment Completed ({utr_readable})"
+        else:
+            email_sentence = (
+                f"Accounts has paid ₹{bank_paid_now:,.2f} to {vendor_name} and 100% completed the payment "
+                f"for Order {po_number} ({project_display}). No pending balance remains."
+            )
+            bell_msg = (
+                f"100% Payment Completed: ₹{bank_paid_now:,.0f} paid to {vendor_name} for {po_number} "
+                f"({ticket.project_code}). Fully cleared!"
+            )
+            status_readable = f"100% Paid in Full ({utr_readable})"
+
+        # Collect PM + Site Manager + Purchase Executive(s) + Site Coordinator
+        stakeholder_ids = [
+            ticket.assigned_project_manager_id,
+            ticket.assigned_site_manager_id,
+            ticket.coordinator_id
+        ]
+        purchase_users = db.query(models.User).filter(
+            models.User.role == "Purchase Executive",
+            models.User.is_active == True
+        ).all()
+        stakeholder_ids.extend([pe.id for pe in purchase_users])
+
+        # Fallback: if Site Manager wasn't stored on the ticket row, check audit history for Site Manager sign-off
+        if not ticket.assigned_site_manager_id:
+            sm_hist = db.query(models.TicketHistory).filter(
+                models.TicketHistory.ticket_number == ticket.ticket_number,
+                models.TicketHistory.remarks.contains("Site Manager")
+            ).first()
+            if sm_hist:
+                sm_u = db.query(models.User).filter(models.User.name == sm_hist.user_name).first()
+                if sm_u:
+                    stakeholder_ids.append(sm_u.id)
+
+        payment_info_card = {
+            "reference_no": f"{po_number} (Ticket: {ticket.ticket_number})",
+            "payee_name": vendor_name,
+            "amount_paid": bank_paid_now,
+            "tds_amount": tds_now,
+            "remaining_balance": remaining_balance,
+            "utr_no": final_utr,
+            "payment_date": exec_date_str,
+            "remarks": payment_remark or "",
+            "receipt_url": po.payment_advice_url or ""
+        }
+
+        dispatch_payment_notifications(
+            db=db,
+            background_tasks=background_tasks,
+            recipient_user_ids=stakeholder_ids,
+            email_subject=f"Payment Completed for {po_number}",
+            email_body_sentence=email_sentence,
+            bell_message=bell_msg,
+            ticket_or_claim_ref=po_number,
+            project_display=project_display,
+            status_display=status_readable,
+            payment_details=payment_info_card
+        )
+    else:
+        db.commit()
+
     return {
-        "message": "Disbursement successfully logged.",
+        "message": "Disbursement successfully logged and stakeholders notified.",
         "status": ticket.status if ticket else "Dispatched",
         "total_disbursed": new_total_disbursed,
-        "remaining_balance": max(0.0, grand_total - new_total_disbursed)
+        "remaining_balance": remaining_balance
     }
-
 # -------------------------------------------------------------------
 # 📦 PHASE 5: GRN & MATERIAL DISCREPANCY HANDLING ENDPOINT
 # -------------------------------------------------------------------
@@ -4567,17 +4785,105 @@ class PayExpensePayload(BaseModel):
     neft_utr: Optional[str] = ""
 
 @app.put("/api/expenses/{claim_id}/pay")
-def mark_expense_as_paid(claim_id: int, payload: PayExpensePayload, db: Session = Depends(get_db)):
+def mark_expense_as_paid(
+    claim_id: int,
+    payload: PayExpensePayload,
+    background_tasks: BackgroundTasks,
+    db: Session = Depends(get_db)
+):
     claim = db.query(models.ExpenseClaim).filter(models.ExpenseClaim.id == claim_id).first()
     if not claim:
         raise HTTPException(status_code=404, detail="Expense claim not found.")
         
     final_utr = payload.neft_utr.strip() if payload.neft_utr and payload.neft_utr.strip() else "DISBURSED-PENDING-UTR"
+    now_ist = get_ist_time()
     claim.neft_utr = final_utr
     claim.status = "Paid to Employee"
-    claim.paid_at = get_ist_time()
-    
+    claim.paid_at = now_ist
     db.commit()
+
+    # =========================================================================
+    # 🎯 UPDATE #4: SIMPLE EMAIL + BELL ALERT FOR SITE EXPENSE PAYOUT
+    # =========================================================================
+    meta = resolve_expense_metadata(db, claim)
+    is_vendor_exp = meta["expense_type"] == "Vendor"
+    payee_display = meta["vendor_name"] if is_vendor_exp and meta["vendor_name"] else claim.emp_name
+    p_name = meta["project_name"] or claim.project_code
+    project_display = f"{claim.project_code} — {p_name}" if p_name != claim.project_code else claim.project_code
+    paid_amt = float(claim.total_amount or 0.0)
+    utr_readable = "UTR Pending" if final_utr == "DISBURSED-PENDING-UTR" else f"UTR: {final_utr}"
+
+    email_sentence = (
+        f"Accounts has paid ₹{paid_amt:,.2f} to {payee_display} ({claim.expense_category}) "
+        f"for Site {meta['expense_type']} Claim {claim.claim_number} under Project {project_display}."
+    )
+    bell_msg = (
+        f"Claim Paid: ₹{paid_amt:,.0f} disbursed to {payee_display} for {claim.claim_number} ({claim.project_code})."
+    )
+
+    # Gather PM + Submitter/Coordinator + Purchase + Site Manager (if linked on project)
+    stakeholder_ids = []
+    if meta.get("assigned_pm_id"):
+        stakeholder_ids.append(meta["assigned_pm_id"])
+
+    sub_id = getattr(claim, "submitted_by_id", None)
+    if sub_id is None:
+        try:
+            exp_table = getattr(models.ExpenseClaim, "__tablename__", "expense_claims")
+            s_row = db.execute(
+                text(f"SELECT submitted_by_id FROM {exp_table} WHERE id = :cid"),
+                {"cid": claim.id}
+            ).mappings().first()
+            if s_row and s_row.get("submitted_by_id"):
+                sub_id = s_row["submitted_by_id"]
+        except Exception:
+            db.rollback()
+    if sub_id:
+        stakeholder_ids.append(sub_id)
+
+    # Also find any Coordinator / Site Manager / PM linked to this project_code via MaterialTicket
+    ref_ticket = db.query(models.MaterialTicket).filter(
+        models.MaterialTicket.project_code == claim.project_code
+    ).order_by(models.MaterialTicket.id.desc()).first()
+    if ref_ticket:
+        stakeholder_ids.extend([
+            ref_ticket.assigned_project_manager_id,
+            ref_ticket.assigned_site_manager_id,
+            ref_ticket.coordinator_id
+        ])
+
+    # Include active Purchase Executives
+    purchase_users = db.query(models.User).filter(
+        models.User.role == "Purchase Executive",
+        models.User.is_active == True
+    ).all()
+    stakeholder_ids.extend([pe.id for pe in purchase_users])
+
+    payment_info_card = {
+        "reference_no": f"{claim.claim_number} ({meta['expense_type']} Expense)",
+        "payee_name": f"{payee_display} — {claim.expense_category}",
+        "amount_paid": paid_amt,
+        "tds_amount": 0.0,
+        "remaining_balance": None,
+        "utr_no": final_utr,
+        "payment_date": now_ist.strftime("%Y-%m-%d"),
+        "remarks": meta.get("remarks") or "",
+        "receipt_url": claim.receipt_url or ""
+    }
+
+    dispatch_payment_notifications(
+        db=db,
+        background_tasks=background_tasks,
+        recipient_user_ids=stakeholder_ids,
+        email_subject=f"Expense Claim Paid: {claim.claim_number}",
+        email_body_sentence=email_sentence,
+        bell_message=bell_msg,
+        ticket_or_claim_ref=claim.claim_number,
+        project_display=project_display,
+        status_display=f"Payment Completed ({utr_readable})",
+        payment_details=payment_info_card
+    )
+
     return {"message": f"Claim {claim.claim_number} successfully marked as Disbursed ({final_utr})."}
 
 @app.get("/api/expenses/invoice-queue", response_model=dict)

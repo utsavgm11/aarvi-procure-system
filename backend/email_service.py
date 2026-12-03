@@ -4,6 +4,7 @@ import os
 import logging
 import socket
 from datetime import date
+from typing import Optional, Dict, Any
 from email.mime.text import MIMEText
 from email.mime.multipart import MIMEMultipart
 
@@ -44,17 +45,20 @@ DAILY_LIMIT = 400  # Strict daily cap buffer
 email_counter = 0
 last_reset_date = date.today()
 
+
 def send_workflow_email(
-    recipient_email: str, 
-    recipient_name: str, 
-    subject: str, 
-    ticket_number: str, 
-    project_name: str, 
-    status: str, 
-    action_link: str = "https://procure.aarviencon.com"
+    recipient_email: str,
+    recipient_name: str,
+    subject: str,
+    ticket_number: str,
+    project_name: str,
+    status: str,
+    action_link: str = "https://procure.aarviencon.com",
+    payment_details: Optional[Dict[str, Any]] = None
 ):
     """
     Synchronous SMTP dispatch function executed inside FastAPI BackgroundTasks.
+    Supports both standard workflow alerts and rich Update #4 Payment Completion breakdowns.
     """
     global email_counter, last_reset_date
 
@@ -87,6 +91,75 @@ def send_workflow_email(
         msg["From"] = f"Aarvi Procure Engine <{SENDER_EMAIL}>"
         msg["To"] = recipient_email
 
+        # 🎯 Optional Rich Payment Breakdown Block (Update #4)
+        payment_html_block = ""
+        if payment_details:
+            po_or_claim = payment_details.get("reference_no") or ticket_number
+            payee_name = payment_details.get("payee_name") or "N/A"
+            amount_paid = float(payment_details.get("amount_paid") or 0.0)
+            tds_amount = float(payment_details.get("tds_amount") or 0.0)
+            remaining_balance = payment_details.get("remaining_balance")
+            utr_no = payment_details.get("utr_no") or "DISBURSED-PENDING-UTR"
+            payment_date = payment_details.get("payment_date") or str(today)
+            remarks = payment_details.get("remarks") or ""
+            receipt_url = payment_details.get("receipt_url") or ""
+
+            tds_row = (
+                f'<tr><td style="padding: 6px 0; color: #64748b;">TDS Deducted:</td>'
+                f'<td style="padding: 6px 0; text-align: right; font-weight: bold; color: #334155;">₹{tds_amount:,.2f}</td></tr>'
+                if tds_amount > 0 else ""
+            )
+            rem_row = (
+                f'<tr><td style="padding: 6px 0; color: #64748b;">Remaining PO Balance:</td>'
+                f'<td style="padding: 6px 0; text-align: right; font-weight: bold; color: {"#e11d48" if float(remaining_balance) > 1 else "#0b9c54"};">₹{float(remaining_balance):,.2f}</td></tr>'
+                if remaining_balance is not None else ""
+            )
+            remarks_row = (
+                f'<p style="margin: 10px 0 0 0; font-size: 12px; color: #475569; background: #ffffff; padding: 8px 10px; border-radius: 6px; border: 1px solid #e2e8f0;">'
+                f'<strong>Accounts Note:</strong> {remarks}</p>'
+                if remarks else ""
+            )
+            receipt_btn = (
+                f'<p style="margin: 12px 0 0 0; text-align: right;">'
+                f'<a href="{receipt_url}" style="color: #4f46e5; font-size: 12px; font-weight: bold; text-decoration: underline;">View Bank Payment Advice &rarr;</a>'
+                f'</p>'
+                if receipt_url else ""
+            )
+
+            payment_html_block = f"""
+            <div style="background-color: #ecfdf5; border: 1px solid #a7f3d0; border-radius: 8px; padding: 16px; margin: 16px 0;">
+              <p style="margin: 0 0 10px 0; font-size: 12px; font-weight: bold; text-transform: uppercase; letter-spacing: 0.8px; color: #065f46;">
+                Payment Disbursement Summary
+              </p>
+              <table style="width: 100%; border-collapse: collapse; font-size: 13px;">
+                <tr>
+                  <td style="padding: 6px 0; color: #64748b;">Order / Claim Ref:</td>
+                  <td style="padding: 6px 0; text-align: right; font-weight: bold; color: #1e293b;">{po_or_claim}</td>
+                </tr>
+                <tr>
+                  <td style="padding: 6px 0; color: #64748b;">Vendor / Payee:</td>
+                  <td style="padding: 6px 0; text-align: right; font-weight: bold; color: #1e293b;">{payee_name}</td>
+                </tr>
+                <tr>
+                  <td style="padding: 6px 0; color: #64748b;">Amount Disbursed:</td>
+                  <td style="padding: 6px 0; text-align: right; font-weight: bold; color: #0b9c54; font-size: 15px;">₹{amount_paid:,.2f}</td>
+                </tr>
+                {tds_row}
+                {rem_row}
+                <tr style="border-top: 1px dashed #a7f3d0;">
+                  <td style="padding: 8px 0 4px 0; color: #64748b;">UTR / Reference:</td>
+                  <td style="padding: 8px 0 4px 0; text-align: right; font-family: monospace; font-weight: bold; color: #2c2a57;">{utr_no}</td>
+                </tr>
+                <tr>
+                  <td style="padding: 4px 0; color: #64748b;">Execution Date:</td>
+                  <td style="padding: 4px 0; text-align: right; font-weight: bold; color: #334155;">{payment_date}</td>
+                </tr>
+              </table>
+              {remarks_row}
+              {receipt_btn}
+            </div>
+            """
+
         html_body = f"""
         <!DOCTYPE html>
         <html>
@@ -117,6 +190,8 @@ def send_workflow_email(
                 <p style="margin: 4px 0;"><strong>Current Status:</strong> <span style="color: #0b9c54; font-weight: bold;">{status}</span></p>
               </div>
 
+              {payment_html_block}
+
               <a href="{action_link}" class="button">Access Procurement Portal</a>
             </div>
             <div class="footer">
@@ -141,3 +216,26 @@ def send_workflow_email(
 
     except Exception as e:
         logger.error(f"❌ [EMAIL FAILED] -> Could not send email to {recipient_email}. Error: {str(e)}")
+
+
+def send_payment_completion_email(
+    recipient_email: str,
+    recipient_name: str,
+    subject: str,
+    ticket_number: str,
+    project_name: str,
+    status: str,
+    payment_details: Dict[str, Any],
+    action_link: str = "https://procure.aarviencon.com"
+):
+    """Convenience wrapper for Update #4 stakeholder payment completion emails."""
+    return send_workflow_email(
+        recipient_email=recipient_email,
+        recipient_name=recipient_name,
+        subject=subject,
+        ticket_number=ticket_number,
+        project_name=project_name,
+        status=status,
+        action_link=action_link,
+        payment_details=payment_details
+    )
