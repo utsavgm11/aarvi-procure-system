@@ -30,7 +30,7 @@ from docx.enum.table import WD_TABLE_ALIGNMENT
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("AarviProcure")
 
-app = FastAPI(title="Aarvi Encon - Workflow ERP Engine", version="3.3.0")
+app = FastAPI(title="Aarvi Encon - Workflow ERP Engine", version="3.4.0")
 
 # 🎯 Configure Cloudinary securely
 cloudinary.config(
@@ -58,18 +58,24 @@ app.add_middleware(
 def get_ist_time():
     return datetime.utcnow() + timedelta(hours=5, minutes=30)
 
-# ===================================================================
-# 🎯 SAFE SCHEMA AUTO-MIGRATION (Update #1 + Update #2 Tables/Columns)
-# ===================================================================
+# =========================================================================
+# 🎯 SAFE SCHEMA AUTO-MIGRATION (Update #1 + Update #2 + Update #3 Schema)
+# =========================================================================
 def ensure_system_schema():
-    """Safely creates ARC tables and adds Update #1 & #2 columns without breaking existing data."""
+    """Safely creates ARC tables and adds Update #1, #2 & #3 columns without breaking existing data."""
     db = SessionLocal()
     try:
+        ticket_table = getattr(models.MaterialTicket, "__tablename__", "material_tickets")
         exp_table = getattr(models.ExpenseClaim, "__tablename__", "expense_claims")
         quote_table = getattr(models.Quotation, "__tablename__", "quotations")
         po_table = getattr(models.PurchaseOrder, "__tablename__", "purchase_orders")
 
         ddl_statements = [
+            # Update #3: MaterialTicket Direct Origin & Creator columns
+            f"ALTER TABLE {ticket_table} ADD COLUMN IF NOT EXISTS origin_source VARCHAR(100) DEFAULT 'Site Coordinator'",
+            f"ALTER TABLE {ticket_table} ADD COLUMN IF NOT EXISTS created_by_name VARCHAR(255)",
+            f"ALTER TABLE {ticket_table} ADD COLUMN IF NOT EXISTS created_by_role VARCHAR(100)",
+
             # Update #1: ExpenseClaim columns
             f"ALTER TABLE {exp_table} ADD COLUMN IF NOT EXISTS expense_type VARCHAR(50) DEFAULT 'Employee'",
             f"ALTER TABLE {exp_table} ADD COLUMN IF NOT EXISTS project_name VARCHAR(255)",
@@ -160,6 +166,44 @@ def ensure_system_schema():
         logger.warning(f"Schema check skipped or already up to date: {str(e)}")
     finally:
         db.close()
+
+# Helper to read Update #3 MaterialTicket origin metadata safely even if models.py wasn't reloaded yet
+def get_ticket_origin_meta(db: Session, ticket_obj) -> dict:
+    if not ticket_obj:
+        return {"origin_source": "Site Coordinator", "created_by_name": "", "created_by_role": ""}
+
+    origin = getattr(ticket_obj, "origin_source", None)
+    c_name = getattr(ticket_obj, "created_by_name", None)
+    c_role = getattr(ticket_obj, "created_by_role", None)
+
+    if origin is None and not hasattr(models.MaterialTicket, "origin_source"):
+        try:
+            ticket_table = getattr(models.MaterialTicket, "__tablename__", "material_tickets")
+            row = db.execute(
+                text(
+                    f"SELECT origin_source, created_by_name, created_by_role "
+                    f"FROM {ticket_table} WHERE ticket_number = :tno"
+                ),
+                {"tno": ticket_obj.ticket_number}
+            ).mappings().first()
+            if row:
+                origin = row.get("origin_source")
+                c_name = row.get("created_by_name")
+                c_role = row.get("created_by_role")
+        except Exception:
+            db.rollback()
+
+    if not c_name and getattr(ticket_obj, "coordinator_id", None):
+        u = db.query(models.User).filter(models.User.id == ticket_obj.coordinator_id).first()
+        if u:
+            c_name = u.name
+            c_role = c_role or u.role
+
+    return {
+        "origin_source": origin or "Site Coordinator",
+        "created_by_name": c_name or "",
+        "created_by_role": c_role or "Site Coordinator"
+    }
 
 # Helper to parse advance % and balance days even from free-text payment_terms
 def extract_milestone_terms(payment_terms_str: str, explicit_adv: float = 0.0, explicit_days: int = 0):
@@ -270,7 +314,8 @@ class RequisitionRowItem(BaseModel):
     make_brand: Optional[str] = None
     quantity: int
     purpose: Optional[str] = ""  
-    item_type: Optional[str] = "Consumable"  
+    item_type: Optional[str] = "Consumable"
+    is_reimbursable: Optional[bool] = False
 
 class CreateRequisitionPayload(BaseModel):
     project_code: str
@@ -280,7 +325,23 @@ class CreateRequisitionPayload(BaseModel):
     assigned_site_manager_id: Optional[Union[int, str]] = None  
     assigned_project_manager_id: Optional[Union[int, str]] = None 
     items: List[RequisitionRowItem]
-    is_manager_direct_route: Optional[bool] = False 
+    is_manager_direct_route: Optional[bool] = False
+    origin_source: Optional[str] = None
+    created_by_name: Optional[str] = None
+    created_by_role: Optional[str] = None
+
+# 🎯 UPDATE #3: Direct Ticket Creation by Purchase Payload
+class PurchaseDirectTicketPayload(BaseModel):
+    project_code: str
+    project_name: str
+    creator_id: int
+    creator_name: str
+    creator_role: Optional[str] = "Purchase Executive"
+    category: str
+    assigned_project_manager_id: Union[int, str]
+    assigned_site_manager_id: Optional[Union[int, str]] = None
+    remarks: Optional[str] = ""
+    items: List[RequisitionRowItem]
 
 class DirectPOItemRow(BaseModel):
     product_description: str
@@ -406,16 +467,21 @@ def get_dynamic_material_types(db: Session = Depends(get_db)):
 # -------------------------------------------------------------------
 @app.get("/api/projects", response_model=List[dict])
 def get_registered_projects(db: Session = Depends(get_db)):
-    """Fetch distinct existing project codes and names for Site Coordinators and filters."""
-    projects = db.query(
+    """Fetch distinct existing project codes, names, and last assigned PM for auto-fill."""
+    tickets = db.query(
         models.MaterialTicket.project_code,
-        models.MaterialTicket.project_name
-    ).distinct().all()
+        models.MaterialTicket.project_name,
+        models.MaterialTicket.assigned_project_manager_id
+    ).order_by(models.MaterialTicket.id.desc()).all()
     
     proj_map = {}
-    for code, name in projects:
+    for code, name, pm_id in tickets:
         if code and name and code not in proj_map:
-            proj_map[code] = name
+            proj_map[code] = {
+                "project_code": code,
+                "project_name": name,
+                "default_pm_id": pm_id
+            }
 
     if hasattr(models.ExpenseClaim, "project_name"):
         exp_projects = db.query(
@@ -424,15 +490,16 @@ def get_registered_projects(db: Session = Depends(get_db)):
         ).distinct().all()
         for code, name in exp_projects:
             if code and name and code not in proj_map:
-                proj_map[code] = name
+                proj_map[code] = {
+                    "project_code": code,
+                    "project_name": name,
+                    "default_pm_id": None
+                }
 
-    return [
-        {"project_code": code, "project_name": name}
-        for code, name in proj_map.items()
-    ]
+    return list(proj_map.values())
 
 # -------------------------------------------------------------------
-# STAGE 1: SITE COORDINATOR ENTRY GATEWAY
+# STAGE 1: SITE COORDINATOR & PURCHASE DIRECT ENTRY GATEWAY
 # -------------------------------------------------------------------
 @app.post("/api/requisitions", status_code=201)
 def raise_material_requisition(
@@ -444,6 +511,17 @@ def raise_material_requisition(
     
     site_mgr_id = int(payload.assigned_site_manager_id) if payload.assigned_site_manager_id not in [None, "", "null"] else None
     proj_mgr_id = int(payload.assigned_project_manager_id) if payload.assigned_project_manager_id not in [None, "", "null"] else None
+
+    creator_user = db.query(models.User).filter(models.User.id == payload.coordinator_id).first()
+    c_name = payload.created_by_name or (creator_user.name if creator_user else f"User ID: {payload.coordinator_id}")
+    c_role = payload.created_by_role or (creator_user.role if creator_user else "Site Coordinator")
+
+    if payload.origin_source:
+        origin_label = payload.origin_source
+    elif payload.is_manager_direct_route:
+        origin_label = "Purchase Direct" if c_role == "Purchase Executive" else "Manager Direct"
+    else:
+        origin_label = "Site Coordinator"
     
     if payload.is_manager_direct_route:
         initial_status = "Pending Sourcing"
@@ -460,6 +538,13 @@ def raise_material_requisition(
         assigned_project_manager_id=proj_mgr_id,
         status=initial_status
     )
+    if hasattr(master_ticket, "origin_source"):
+        master_ticket.origin_source = origin_label
+    if hasattr(master_ticket, "created_by_name"):
+        master_ticket.created_by_name = c_name
+    if hasattr(master_ticket, "created_by_role"):
+        master_ticket.created_by_role = c_role
+
     db.add(master_ticket)
     
     for idx, row in enumerate(payload.items, start=1):
@@ -469,24 +554,39 @@ def raise_material_requisition(
             product_description=row.product_description,
             make_brand=row.make_brand,
             quantity=row.quantity,
-            purpose=row.purpose,
-            item_type=row.item_type
+            purpose=row.purpose or "Site Requirement",
+            item_type=row.item_type,
+            is_reimbursable=bool(row.is_reimbursable)
         )
         db.add(db_item)
         
     if payload.is_manager_direct_route:
-        remarks_text = "Manager Direct Sourcing Request. Routed directly to Purchasing Desk."
+        remarks_text = f"{origin_label} Request initiated by {c_name} ({c_role}). Routed directly to Purchasing Desk."
     else:
-        remarks_text = f"Material Sheet uploaded. Routed to {'Site Manager' if site_mgr_id else 'Project Manager'}."
+        remarks_text = f"Material Sheet uploaded by {c_name}. Routed to {'Site Manager' if site_mgr_id else 'Project Manager'}."
         
     history = models.TicketHistory(
         ticket_number=ticket_number,
-        user_name=f"User ID: {payload.coordinator_id}",
+        user_name=c_name,
         action_taken="Ticket Raised",
         remarks=remarks_text
     )
     db.add(history)
     db.commit()
+
+    # Persist origin fields via SQL if models.py wasn't reloaded yet
+    try:
+        ticket_table = getattr(models.MaterialTicket, "__tablename__", "material_tickets")
+        db.execute(
+            text(
+                f"UPDATE {ticket_table} SET origin_source = :orig, "
+                f"created_by_name = :cname, created_by_role = :crole WHERE ticket_number = :tno"
+            ),
+            {"orig": origin_label, "cname": c_name, "crole": c_role, "tno": ticket_number}
+        )
+        db.commit()
+    except Exception:
+        db.rollback()
     
     target_user_id = (site_mgr_id or proj_mgr_id) if not payload.is_manager_direct_route else None
     
@@ -503,7 +603,123 @@ def raise_material_requisition(
                 status=initial_status
             )
     
-    return {"ticket_number": ticket_number, "status": initial_status}
+    return {"ticket_number": ticket_number, "status": initial_status, "origin_source": origin_label}
+
+# =========================================================================
+# 🎯 UPDATE #3: DIRECT TICKET CREATION BY PURCHASE ENDPOINT
+# =========================================================================
+@app.post("/api/requisitions/purchase-direct", status_code=201)
+def raise_purchase_direct_ticket(
+    payload: PurchaseDirectTicketPayload,
+    background_tasks: BackgroundTasks,
+    db: Session = Depends(get_db)
+):
+    """
+    Allows Purchase Executive to raise a material/service ticket directly:
+    - Mandatory Project Code, Project Name, and Assigned Project Manager
+    - Explicitly tagged with origin_source = 'Purchase Direct'
+    - Skips Site Coordinator / Site Manager handshake and lands straight in 'Pending Sourcing'
+      (ready immediately for ARC Drawdown or Standard 3-Quote Bidding)
+    """
+    if payload.assigned_project_manager_id in [None, "", "null"]:
+        raise HTTPException(status_code=400, detail="Assigned Project Manager is mandatory for Purchase Direct tickets.")
+    if not payload.items or len(payload.items) == 0:
+        raise HTTPException(status_code=400, detail="At least one line item is required.")
+
+    proj_mgr_id = int(payload.assigned_project_manager_id)
+    site_mgr_id = int(payload.assigned_site_manager_id) if payload.assigned_site_manager_id not in [None, "", "null"] else None
+    ticket_number = f"REQ-2026-{random.randint(100000, 999999)}"
+    initial_status = "Pending Sourcing"
+    origin_label = "Purchase Direct"
+
+    master_ticket = models.MaterialTicket(
+        ticket_number=ticket_number,
+        project_code=payload.project_code.strip(),
+        project_name=payload.project_name.strip(),
+        coordinator_id=payload.creator_id,
+        category=payload.category,
+        assigned_site_manager_id=site_mgr_id,
+        assigned_project_manager_id=proj_mgr_id,
+        status=initial_status
+    )
+    if hasattr(master_ticket, "origin_source"):
+        master_ticket.origin_source = origin_label
+    if hasattr(master_ticket, "created_by_name"):
+        master_ticket.created_by_name = payload.creator_name
+    if hasattr(master_ticket, "created_by_role"):
+        master_ticket.created_by_role = payload.creator_role or "Purchase Executive"
+
+    db.add(master_ticket)
+
+    for idx, row in enumerate(payload.items, start=1):
+        db.add(models.TicketItem(
+            ticket_number=ticket_number,
+            item_index=idx,
+            product_description=row.product_description,
+            make_brand=row.make_brand or "",
+            quantity=int(row.quantity) if row.quantity else 1,
+            purpose=row.purpose or "Direct Purchase Procurement",
+            item_type=row.item_type or "Consumable",
+            is_reimbursable=bool(row.is_reimbursable)
+        ))
+
+    pm_user = db.query(models.User).filter(models.User.id == proj_mgr_id).first()
+    pm_name = pm_user.name if pm_user else f"PM #{proj_mgr_id}"
+
+    audit_note = (
+        f"[Origin: Purchase Direct] Ticket raised directly by {payload.creator_name} ({payload.creator_role or 'Purchase Executive'}) "
+        f"under Project {payload.project_code} — {payload.project_name} (Assigned PM: {pm_name}). "
+        f"Routed immediately to Sourcing Inbox."
+    )
+    if payload.remarks and payload.remarks.strip():
+        audit_note += f" Remarks: {payload.remarks.strip()}"
+
+    db.add(models.TicketHistory(
+        ticket_number=ticket_number,
+        user_name=payload.creator_name,
+        action_taken="Direct Ticket Raised by Purchase",
+        remarks=audit_note
+    ))
+    db.commit()
+
+    # Persist origin fields via SQL if models.py wasn't reloaded yet
+    try:
+        ticket_table = getattr(models.MaterialTicket, "__tablename__", "material_tickets")
+        db.execute(
+            text(
+                f"UPDATE {ticket_table} SET origin_source = :orig, "
+                f"created_by_name = :cname, created_by_role = :crole WHERE ticket_number = :tno"
+            ),
+            {
+                "orig": origin_label,
+                "cname": payload.creator_name,
+                "crole": payload.creator_role or "Purchase Executive",
+                "tno": ticket_number
+            }
+        )
+        db.commit()
+    except Exception:
+        db.rollback()
+
+    # Inform assigned Project Manager for visibility
+    if pm_user and pm_user.email:
+        background_tasks.add_task(
+            send_workflow_email,
+            recipient_email=pm_user.email,
+            recipient_name=pm_user.name,
+            subject=f"FYI: Direct Procurement Ticket {ticket_number} Raised by Purchase ({payload.project_code})",
+            ticket_number=ticket_number,
+            project_name=payload.project_name,
+            status="Pending Sourcing (Purchase Direct)"
+        )
+
+    return {
+        "ticket_number": ticket_number,
+        "status": initial_status,
+        "origin_source": origin_label,
+        "project_manager": pm_name,
+        "message": f"Direct Ticket {ticket_number} created and placed in Sourcing Inbox!"
+    }
 
 @app.post("/api/requisitions/direct-fast-track", status_code=201)
 def raise_direct_manager_purchase_order(
@@ -523,6 +739,13 @@ def raise_direct_manager_purchase_order(
         assigned_project_manager_id=payload.creator_id,
         status="Awaiting Digital Signature"
     )
+    if hasattr(master_ticket, "origin_source"):
+        master_ticket.origin_source = "Manager Fast-Track"
+    if hasattr(master_ticket, "created_by_name"):
+        master_ticket.created_by_name = payload.creator_name
+    if hasattr(master_ticket, "created_by_role"):
+        master_ticket.created_by_role = "Project Manager"
+
     db.add(master_ticket)
     
     for idx, row in enumerate(payload.items, start=1):
@@ -580,6 +803,19 @@ def raise_direct_manager_purchase_order(
     ))
     
     db.commit()
+
+    try:
+        ticket_table = getattr(models.MaterialTicket, "__tablename__", "material_tickets")
+        db.execute(
+            text(
+                f"UPDATE {ticket_table} SET origin_source = 'Manager Fast-Track', "
+                f"created_by_name = :cname, created_by_role = 'Project Manager' WHERE ticket_number = :tno"
+            ),
+            {"cname": payload.creator_name, "tno": ticket_number}
+        )
+        db.commit()
+    except Exception:
+        db.rollback()
     
     creator_user = db.query(models.User).filter(models.User.id == payload.creator_id).first()
     if creator_user and creator_user.email:
@@ -905,7 +1141,6 @@ def attach_vendor_quotations(
     ))
     db.commit()
 
-    # Persist advance_percentage and balance_due_days via raw SQL if models.py hasn't added attributes yet
     try:
         quote_table = getattr(models.Quotation, "__tablename__", "quotations")
         for q_obj, adv_pct, bal_days in created_quotes:
@@ -996,7 +1231,6 @@ async def register_new_arc_contract(
             logger.error(f"ARC contract upload failed: {str(e)}")
             raise HTTPException(status_code=500, detail="Failed to upload ARC document.")
 
-    # Auto-register vendor in Master Directory if new
     clean_vname = vendor_name.strip()
     if clean_vname and not db.query(models.Vendor).filter(models.Vendor.name == clean_vname).first():
         db.add(models.Vendor(
@@ -1120,7 +1354,6 @@ async def execute_arc_drawdown_for_ticket(
     bal_days = int(arc.get("balance_due_days") or 0)
     p_terms = arc.get("payment_terms") or f"ARC {arc['arc_number']} Fixed-Rate Call-Off"
 
-    # Upload optional vendor invoice right away
     invoice_url = None
     if file:
         ext = os.path.splitext(file.filename)[1].lower()
@@ -1139,19 +1372,16 @@ async def execute_arc_drawdown_for_ticket(
             logger.error(f"ARC invoice upload failed: {str(e)}")
             raise HTTPException(status_code=500, detail="Failed to upload vendor invoice.")
 
-    # 1. Deduct quantity from ARC pool
     db.execute(
         text("UPDATE rate_contracts SET remaining_quantity = :nbal WHERE id = :aid"),
         {"nbal": new_balance, "aid": arc_id}
     )
 
-    # 2. Update TicketItem quantity to match drawdown
     db.query(models.TicketItem).filter(
         models.TicketItem.ticket_number == ticket_number,
         models.TicketItem.item_index == item_index
     ).update({"quantity": quantity_drawn})
 
-    # 3. Insert locked winning Quotation row tied to ARC (skips 3-quote comparison)
     db.query(models.Quotation).filter(
         models.Quotation.ticket_number == ticket_number,
         models.Quotation.item_index == item_index
@@ -1192,7 +1422,6 @@ async def execute_arc_drawdown_for_ticket(
     except Exception:
         db.rollback()
 
-    # 4. Check if all rows on this ticket now have a selected quote
     total_items_count = db.query(models.TicketItem).filter(models.TicketItem.ticket_number == ticket_number).count()
     selected_quotes_count = db.query(models.Quotation).filter(
         models.Quotation.ticket_number == ticket_number,
@@ -1226,7 +1455,6 @@ async def execute_arc_drawdown_for_ticket(
             po_obj.proforma_invoice_url = invoice_url
         db.commit()
 
-    # Save ARC metadata on PurchaseOrder
     try:
         po_table = getattr(models.PurchaseOrder, "__tablename__", "purchase_orders")
         db.execute(
@@ -1240,7 +1468,6 @@ async def execute_arc_drawdown_for_ticket(
     except Exception:
         db.rollback()
 
-    # 5. Record ARC Drawdown audit entry
     db.execute(
         text("""
             INSERT INTO rate_contract_drawdowns (
@@ -1274,8 +1501,6 @@ async def execute_arc_drawdown_for_ticket(
 
     ticket_completed_sourcing = selected_quotes_count >= total_items_count
     if ticket_completed_sourcing:
-        # Skip 3-quote bidding and PO digital signature completely:
-        # If invoice was attached right now -> route to PM Invoice Clearance; otherwise -> Approved (ready in Master PO Ledger for invoice upload & GRN)
         if invoice_url or invoice_no:
             ticket.status = "PI Pending PM Approval"
             pm = db.query(models.User).filter(models.User.id == ticket.assigned_project_manager_id).first()
@@ -1356,7 +1581,6 @@ def process_financial_signoff(
         db.add(new_po)
         db.commit()
 
-        # Copy winning quotation's milestone terms onto the new PurchaseOrder
         winning_q = db.query(models.Quotation).filter(
             models.Quotation.ticket_number == ticket_number,
             models.Quotation.is_selected == True
@@ -1476,8 +1700,9 @@ def get_pending_vetting_tickets(manager_id: int, db: Session = Depends(get_db)):
     
     response = []
     for t in tickets:
+        orig_meta = get_ticket_origin_meta(db, t)
         coordinator = db.query(models.User).filter(models.User.id == t.coordinator_id).first()
-        coordinator_name = coordinator.name if coordinator else "Unknown Coordinator"
+        coordinator_name = orig_meta["created_by_name"] or (coordinator.name if coordinator else "Unknown Coordinator")
         
         response.append({
             "ticket_number": t.ticket_number, 
@@ -1485,7 +1710,8 @@ def get_pending_vetting_tickets(manager_id: int, db: Session = Depends(get_db)):
             "project_name": t.project_name, 
             "status": t.status,
             "category": t.category,
-            "raised_by": coordinator_name
+            "raised_by": coordinator_name,
+            "origin_source": orig_meta["origin_source"]
         })
         
     return response
@@ -1528,7 +1754,7 @@ def get_coordinator_completed_history(coordinator_id: int, db: Session = Depends
     for t in tickets:
         log = db.query(models.TicketHistory).filter(
             models.TicketHistory.ticket_number == t.ticket_number,
-            models.TicketHistory.action_taken.in_(["Ticket Raised", "Explicit Sign-Off Applied"])
+            models.TicketHistory.action_taken.in_(["Ticket Raised", "Explicit Sign-Off Applied", "Direct Ticket Raised by Purchase"])
         ).order_by(models.TicketHistory.id.desc()).first()
         
         response.append({
@@ -1575,7 +1801,22 @@ def get_pending_sourcing_tickets(db: Session = Depends(get_db)):
         models.MaterialTicket.status == "Pending Sourcing"
     ).order_by(models.MaterialTicket.created_at.desc()).all()
     
-    return [{"ticket_number": t.ticket_number, "project_code": t.project_code, "project_name": t.project_name, "status": t.status, "category": t.category} for t in tickets]
+    response = []
+    for t in tickets:
+        orig_meta = get_ticket_origin_meta(db, t)
+        pm_u = db.query(models.User).filter(models.User.id == t.assigned_project_manager_id).first()
+        response.append({
+            "ticket_number": t.ticket_number,
+            "project_code": t.project_code,
+            "project_name": t.project_name,
+            "status": t.status,
+            "category": t.category,
+            "origin_source": orig_meta["origin_source"],
+            "created_by_name": orig_meta["created_by_name"],
+            "created_by_role": orig_meta["created_by_role"],
+            "project_manager": pm_u.name if pm_u else ""
+        })
+    return response
 
 @app.get("/api/requisitions/purchase-history", response_model=List[dict])
 def get_purchase_history(db: Session = Depends(get_db)):
@@ -1591,10 +1832,12 @@ def get_purchase_history(db: Session = Depends(get_db)):
     
     response = []
     for t in tickets:
+        orig_meta = get_ticket_origin_meta(db, t)
         log = db.query(models.TicketHistory).filter(
             models.TicketHistory.ticket_number == t.ticket_number,
             models.TicketHistory.action_taken.in_([
-                "Quotations Processed", "PO Digitally Signed", "Explicit Sign-Off Applied", "Proforma Invoice Uploaded"
+                "Quotations Processed", "PO Digitally Signed", "Explicit Sign-Off Applied",
+                "Proforma Invoice Uploaded", "Direct Ticket Raised by Purchase"
             ])
         ).order_by(models.TicketHistory.id.desc()).first()
         
@@ -1604,7 +1847,9 @@ def get_purchase_history(db: Session = Depends(get_db)):
             "project_name": t.project_name,
             "status": t.status,
             "action_date": str(log.timestamp.strftime('%d-%m-%Y %H:%M')) if log else "Date Unavailable",
-            "category": t.category
+            "category": t.category,
+            "origin_source": orig_meta["origin_source"],
+            "created_by_name": orig_meta["created_by_name"]
         })
     return response
 
@@ -1630,7 +1875,19 @@ def get_pending_management_approval_tickets(manager_id: int, db: Session = Depen
             ])
         ).order_by(models.MaterialTicket.created_at.desc()).all()
         
-    return [{"ticket_number": t.ticket_number, "project_code": t.project_code, "project_name": t.project_name, "status": t.status} for t in tickets]
+    response = []
+    for t in tickets:
+        orig_meta = get_ticket_origin_meta(db, t)
+        response.append({
+            "ticket_number": t.ticket_number,
+            "project_code": t.project_code,
+            "project_name": t.project_name,
+            "status": t.status,
+            "category": t.category,
+            "origin_source": orig_meta["origin_source"],
+            "created_by_name": orig_meta["created_by_name"]
+        })
+    return response
    
 @app.get("/api/requisitions/pm-history/{manager_id}", response_model=List[dict])
 def get_pm_history(manager_id: int, db: Session = Depends(get_db)):
@@ -1650,6 +1907,7 @@ def get_pm_history(manager_id: int, db: Session = Depends(get_db)):
     
     response = []
     for t in tickets:
+        orig_meta = get_ticket_origin_meta(db, t)
         log = db.query(models.TicketHistory).filter(
             models.TicketHistory.ticket_number == t.ticket_number,
             models.TicketHistory.action_taken.in_(["Approve", "Proforma Invoice Approved", "Milestone Balance Approved"])
@@ -1660,6 +1918,7 @@ def get_pm_history(manager_id: int, db: Session = Depends(get_db)):
             "project_code": t.project_code,
             "project_name": t.project_name,
             "status": t.status,
+            "origin_source": orig_meta["origin_source"],
             "approval_date": str(log.timestamp.strftime('%d-%m-%Y %H:%M')) if log else "Date Unavailable"
         })
     return response
@@ -1672,6 +1931,7 @@ def get_director_history(db: Session = Depends(get_db)):
     
     response = []
     for t in tickets:
+        orig_meta = get_ticket_origin_meta(db, t)
         log = db.query(models.TicketHistory).filter(
             models.TicketHistory.ticket_number == t.ticket_number,
             models.TicketHistory.action_taken == "Approve"
@@ -1682,6 +1942,7 @@ def get_director_history(db: Session = Depends(get_db)):
             "project_code": t.project_code,
             "project_name": t.project_name,
             "status": t.status,
+            "origin_source": orig_meta["origin_source"],
             "approval_date": str(log.timestamp.strftime('%d-%m-%Y %H:%M')) if log else "Date Unavailable"
         })
     return response
@@ -1725,6 +1986,7 @@ def get_purchase_orders_awaiting_signature(db: Session = Depends(get_db)):
     
     response = []
     for po_obj, ticket_obj in orders:
+        orig_meta = get_ticket_origin_meta(db, ticket_obj)
         winning_quotes = db.query(models.Quotation).filter(
             models.Quotation.ticket_number == po_obj.ticket_number,
             models.Quotation.is_selected == True
@@ -1745,7 +2007,8 @@ def get_purchase_orders_awaiting_signature(db: Session = Depends(get_db)):
             "project_code": ticket_obj.project_code,
             "status": "Awaiting Digital Signature",
             "approved_by": "Pending Executive Seal",
-            "category": ticket_obj.category 
+            "category": ticket_obj.category,
+            "origin_source": orig_meta["origin_source"]
         })
         
     return response
@@ -2171,6 +2434,7 @@ def get_finalized_purchase_orders(
     
     response = []
     for po_obj, ticket_obj in orders:
+        orig_meta = get_ticket_origin_meta(db, ticket_obj)
         winning_quotes = db.query(models.Quotation).filter(
             models.Quotation.ticket_number == po_obj.ticket_number,
             models.Quotation.is_selected == True
@@ -2212,6 +2476,8 @@ def get_finalized_purchase_orders(
             "po_number": po_obj.po_number,
             "arc_number": ext_meta.get("arc_number") or "",
             "ticket_number": po_obj.ticket_number,
+            "origin_source": orig_meta["origin_source"],
+            "created_by_name": orig_meta["created_by_name"],
             "generated_at": po_obj.generated_at.strftime('%d-%b-%Y %I:%M %p') if po_obj.generated_at else "N/A",
             "requisition_date": ticket_obj.created_at.strftime('%d-%b-%Y') if getattr(ticket_obj, 'created_at', None) else "N/A",
             "vendor_name": primary_vendor,
@@ -2269,11 +2535,6 @@ def get_finalized_purchase_orders(
 # =====================================================================
 @app.get("/api/purchase-orders/milestone-due-alerts", response_model=List[dict])
 def get_milestone_balance_due_alerts(db: Session = Depends(get_db)):
-    """
-    Returns split-payment POs where an advance has been paid (or day-bound credit applies),
-    balance > 0, and balance_due_days > 0 — running strictly on commercial payment terms
-    INDEPENDENT of whether GRN has been logged yet.
-    """
     today = get_ist_time().date()
     orders = db.query(models.PurchaseOrder, models.MaterialTicket).join(
         models.MaterialTicket,
@@ -2306,13 +2567,11 @@ def get_milestone_balance_due_alerts(db: Session = Depends(get_db)):
             int(ext.get("balance_due_days") or 0)
         )
 
-        # Must be a split/milestone order where advance is already paid (or 0% advance credit window)
         if bal_days <= 0:
             continue
         if adv_pct > 0 and disbursed <= 0:
             continue
 
-        # Determine due date: explicit balance_due_date -> or payment_date + bal_days -> or generated_at + bal_days
         due_dt = None
         if ext.get("balance_due_date"):
             try:
@@ -2414,7 +2673,6 @@ async def request_milestone_balance_pm_approval(
     if invoice_no:
         po.tax_invoice_no = invoice_no
 
-    # Route ticket to Project Manager mandatory gate BEFORE Accounts can pay remaining balance
     ticket.status = "Balance Pending PM Approval"
 
     try:
@@ -2502,7 +2760,6 @@ async def update_po_invoice_details(
     po.invoice_remark = invoice_remark
     po.invoice_duration = invoice_duration
 
-    # Sync milestone numbers if payment_terms text was updated here
     adv_pct, bal_days = extract_milestone_terms(invoice_duration)
     if adv_pct > 0 or bal_days > 0:
         try:
@@ -3008,11 +3265,10 @@ def get_user_notifications(user_id: int, db: Session = Depends(get_db)):
             notifications.append({
                 "id": f"sourcing-{t.ticket_number}",
                 "type": "info",
-                "message": f"Requisition {t.ticket_number} approved. Please attach vendor quotation sheets or fulfill via ARC.",
+                "message": f"Requisition {t.ticket_number} ready in Sourcing Inbox — attach quotes or fulfill via ARC.",
                 "link": f"/dashboard/sourcing"
             })
 
-        # Surface 5-day milestone due alerts in Purchase bell notifications too
         try:
             due_alerts = get_milestone_balance_due_alerts(db)
             for da in due_alerts:
@@ -3254,7 +3510,6 @@ def approve_milestone_balance_alias(
     background_tasks: BackgroundTasks,
     db: Session = Depends(get_db)
 ):
-    """Dedicated alias endpoint for approving pending milestone balance packets."""
     return approve_proforma_invoice(ticket_number, payload, background_tasks, db)
 
 # -------------------------------------------------------------------
@@ -3277,6 +3532,7 @@ def get_pending_disbursement_pos(db: Session = Depends(get_db)):
     
     response = []
     for ticket_obj in tickets:
+        orig_meta = get_ticket_origin_meta(db, ticket_obj)
         po_obj = db.query(models.PurchaseOrder).filter(
             models.PurchaseOrder.ticket_number == ticket_obj.ticket_number
         ).first()
@@ -3312,7 +3568,6 @@ def get_pending_disbursement_pos(db: Session = Depends(get_db)):
         is_recurring = getattr(primary_quote, 'is_recurring', False) if primary_quote else False
         bal_pm_status = ext.get("balance_pm_status") or "NONE"
 
-        # Enforce PM Approval Gate before Accounts can disburse the remaining milestone balance (for non-recurring split POs)
         requires_pm_balance_gate = (
             not is_recurring
             and already_disbursed > 0
@@ -3326,6 +3581,7 @@ def get_pending_disbursement_pos(db: Session = Depends(get_db)):
             "po_number": po_num,
             "arc_number": ext.get("arc_number") or "",
             "ticket_number": ticket_obj.ticket_number,
+            "origin_source": orig_meta["origin_source"],
             "project_name": ticket_obj.project_name,
             "project_code": ticket_obj.project_code,
             "project_manager": project_manager,
@@ -3402,7 +3658,6 @@ async def process_po_disbursement(
 
     ticket = db.query(models.MaterialTicket).filter(models.MaterialTicket.ticket_number == po.ticket_number).first()
 
-    # Safety Guard: Block releasing the 2nd/final milestone balance on non-recurring split POs unless PM approved it
     if (
         not is_recurring
         and previous_disbursed > 0
@@ -3446,7 +3701,6 @@ async def process_po_disbursement(
     
     remaining_balance = grand_total - new_total_disbursed
 
-    # 🎯 Start the independent day counter for remaining milestone balance right when advance is paid
     if previous_disbursed == 0 and remaining_balance > 1.0 and bal_days > 0:
         try:
             start_dt = datetime.strptime(exec_date_str[:10], "%Y-%m-%d").date()
@@ -3592,7 +3846,6 @@ async def process_goods_receipt_note(
                 action = "Material Delivered & Order Closed"
                 detail_text = f"100% Goods verified at site by {user_name}. Order is fully paid and delivered. Closed/Completed."
             elif ticket.status in ["Balance Pending PM Approval", "Balance Approved - Sent to Accounts", "PI Pending PM Approval", "PI Approved - Sent to Accounts"]:
-                # Preserve active payment approval status while recording clean GRN
                 action = "Material Delivered & Clean GRN Verified"
                 detail_text = f"100% Goods verified at site by {user_name} while payment clearance ({ticket.status}) is in progress."
             else:
@@ -4399,7 +4652,6 @@ def get_project_ledger_alias(
     user_role: Optional[str] = None,
     db: Session = Depends(get_db)
 ):
-    """Backward-compatible alias for MasterPOLedgerDesk."""
     return get_all_expense_claims_for_ledger(user_id=user_id, user_role=user_role, db=db)
 
 class GenerateClientInvoicePayload(BaseModel):
@@ -4487,7 +4739,7 @@ def check_upcoming_lease_billings():
                     status="URGENT: Review Renewal Options"
                 )
 
-        # 3. 🎯 Check for 5-Day Pre-Due Milestone Balance Payments (Independent of GRN)
+        # 3. Check for 5-Day Pre-Due Milestone Balance Payments (Independent of GRN)
         due_alerts = get_milestone_balance_due_alerts(db)
         purchase_execs = db.query(models.User).filter(
             models.User.role == "Purchase Executive",

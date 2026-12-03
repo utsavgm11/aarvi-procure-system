@@ -36,6 +36,12 @@ class MaterialTicket(Base):
 
     category = Column(String, default="GOODS")
     status = Column(String, default="Pending Site Manager")
+
+    # 🎯 UPDATE #3: Direct Ticket Origin & Creator Tracking
+    origin_source = Column(String(100), default="Site Coordinator")  # "Site Coordinator", "Purchase Direct", "Manager Fast-Track"
+    created_by_name = Column(String(255), nullable=True)
+    created_by_role = Column(String(100), nullable=True)
+
     created_at = Column(DateTime, default=get_ist_time)
 
 

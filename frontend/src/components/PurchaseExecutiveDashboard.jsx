@@ -5,7 +5,7 @@ import {
   ShoppingCart, FileCheck, CheckCircle2, Clock, Trash2, Send, Plus, 
   Download, Edit3, FileText, AlertCircle, ShieldAlert, Truck, ExternalLink, 
   MessageSquare, X, AlertOctagon, Paperclip, Save, Check, AlertTriangle,
-  Layers, BellRing, Calendar, PackageCheck, History
+  Layers, BellRing, Calendar, PackageCheck, History, Zap
 } from 'lucide-react';
 import { Card, Button, StatusBadge, Input } from './ui/SharedUI';
 // 🎯 REQUIRED ASSETS FOR DOCUMENT RENDERING
@@ -17,11 +17,12 @@ const API_BASE_URL = "https://aarvi-procure-system.onrender.com/api";
 export default function PurchaseExecutiveDashboard({ currentUser }) {
   const storedSession = localStorage.getItem('aarvi_session') || sessionStorage.getItem('aarvi_session');
   const activeUser = currentUser || (storedSession ? JSON.parse(storedSession) : {});
-  const currentUserId = activeUser.id || null;
+  const currentUserId = activeUser.id || 1;
   const currentUserName = activeUser.name || "Purchase Executive";
   const currentUserRole = activeUser.role || "Purchase Executive";
 
-  const [activeTab, setActiveTab] = useState('sourcing'); // 'sourcing' | 'arc_vault' | 'balance_alerts' | 'history'
+  // 'sourcing' | 'direct_ticket' | 'arc_vault' | 'balance_alerts' | 'history'
+  const [activeTab, setActiveTab] = useState('sourcing');
   
   // Sourcing State
   const [sourcingTickets, setSourcingTickets] = useState([]);
@@ -87,6 +88,32 @@ export default function PurchaseExecutiveDashboard({ currentUser }) {
   const [balancePacketForms, setBalancePacketForms] = useState({}); // { [po_number]: { invoice_no, remarks, file } }
   const [balancePacketSubmitting, setBalancePacketSubmitting] = useState(null);
 
+  // =========================================================================
+  // 🎯 UPDATE #3: DIRECT TICKET CREATION BY PURCHASE STATE
+  // =========================================================================
+  const [registeredProjects, setRegisteredProjects] = useState([]);
+  const [projectManagers, setProjectManagers] = useState([]);
+  const [siteManagers, setSiteManagers] = useState([]);
+  const [directTicketSubmitting, setDirectTicketSubmitting] = useState(false);
+  const [directForm, setDirectForm] = useState({
+    project_code: '',
+    project_name: '',
+    category: 'GOODS',
+    assigned_project_manager_id: '',
+    assigned_site_manager_id: '',
+    remarks: ''
+  });
+  const [directItems, setDirectItems] = useState([
+    {
+      product_description: '',
+      make_brand: '',
+      quantity: 1,
+      item_type: 'Consumable',
+      purpose: 'Direct Purchase Procurement',
+      is_reimbursable: false
+    }
+  ]);
+
   const fetchVendorsAndTypes = useCallback(async () => {
     try {
       const res = await axios.get(`${API_BASE_URL}/vendors`);
@@ -96,6 +123,21 @@ export default function PurchaseExecutiveDashboard({ currentUser }) {
         setDynamicMaterialTypes(typeRes.data);
       }
     } catch (err) { console.error("Failed to load vendor directory or types", err); }
+  }, []);
+
+  const fetchDirectTicketMetadata = useCallback(async () => {
+    try {
+      const [projRes, pmRes, smRes] = await Promise.all([
+        axios.get(`${API_BASE_URL}/projects`),
+        axios.get(`${API_BASE_URL}/users/by-role`, { params: { role: 'Project Manager' } }),
+        axios.get(`${API_BASE_URL}/users/by-role`, { params: { role: 'Site Manager' } })
+      ]);
+      if (Array.isArray(projRes.data)) setRegisteredProjects(projRes.data);
+      if (Array.isArray(pmRes.data)) setProjectManagers(pmRes.data);
+      if (Array.isArray(smRes.data)) setSiteManagers(smRes.data);
+    } catch (err) {
+      console.error("Failed to load project/manager directories for direct ticket", err);
+    }
   }, []);
 
   const fetchArcContracts = useCallback(async () => {
@@ -135,9 +177,15 @@ export default function PurchaseExecutiveDashboard({ currentUser }) {
       const standardSourcing = sourcingRes.data;
       const extraUsageIntercepts = extraUsageRes.data.filter(t => t.status === "Extra Usage - Pending Purchase");
       
-      setSourcingTickets([...standardSourcing, ...extraUsageIntercepts]);
-    } catch (err) { console.error(err); } 
-    finally { setLoading(false); }
+      const combined = [...standardSourcing, ...extraUsageIntercepts];
+      setSourcingTickets(combined);
+      return combined;
+    } catch (err) {
+      console.error(err);
+      return [];
+    } finally {
+      setLoading(false);
+    }
   }, []);
 
   const fetchHistory = useCallback(async () => {
@@ -154,13 +202,22 @@ export default function PurchaseExecutiveDashboard({ currentUser }) {
     setTimeout(() => {
       if (!isMounted) return;
       fetchVendorsAndTypes();
+      fetchDirectTicketMetadata();
       fetchArcContracts();
       fetchMilestoneBalanceAlerts();
       if (activeTab === 'sourcing') fetchPendingSourcing();
       if (activeTab === 'history') fetchHistory();
     }, 0);
     return () => { isMounted = false; };
-  }, [activeTab, fetchPendingSourcing, fetchHistory, fetchVendorsAndTypes, fetchArcContracts, fetchMilestoneBalanceAlerts]);
+  }, [
+    activeTab,
+    fetchPendingSourcing,
+    fetchHistory,
+    fetchVendorsAndTypes,
+    fetchDirectTicketMetadata,
+    fetchArcContracts,
+    fetchMilestoneBalanceAlerts
+  ]);
 
   const switchTab = (tab) => {
     setActiveTab(tab);
@@ -476,6 +533,128 @@ export default function PurchaseExecutiveDashboard({ currentUser }) {
     }
   };
 
+  // =========================================================================
+  // 🎯 UPDATE #3 HANDLERS: RAISE DIRECT TICKET BY PURCHASE
+  // =========================================================================
+  const handleDirectProjectCodeChange = (val) => {
+    const matched = registeredProjects.find(
+      p => p.project_code?.toLowerCase() === val.trim().toLowerCase()
+    );
+    setDirectForm(prev => ({
+      ...prev,
+      project_code: val,
+      project_name: matched ? matched.project_name : prev.project_name,
+      assigned_project_manager_id:
+        matched?.default_pm_id && !prev.assigned_project_manager_id
+          ? String(matched.default_pm_id)
+          : prev.assigned_project_manager_id
+    }));
+  };
+
+  const handleAddDirectItemRow = () => {
+    setDirectItems(prev => [
+      ...prev,
+      {
+        product_description: '',
+        make_brand: '',
+        quantity: 1,
+        item_type: 'Consumable',
+        purpose: 'Direct Purchase Procurement',
+        is_reimbursable: false
+      }
+    ]);
+  };
+
+  const handleRemoveDirectItemRow = (idx) => {
+    if (directItems.length <= 1) return;
+    setDirectItems(prev => prev.filter((_, i) => i !== idx));
+  };
+
+  const handleDirectItemChange = (idx, field, val) => {
+    setDirectItems(prev => prev.map((row, i) => (i === idx ? { ...row, [field]: val } : row)));
+  };
+
+  const handleCreateDirectTicketSubmit = async (e) => {
+    e.preventDefault();
+    if (!directForm.project_code.trim() || !directForm.project_name.trim()) {
+      return setAlert({ type: 'error', message: 'Project Code and Project Name are mandatory.' });
+    }
+    if (!directForm.assigned_project_manager_id) {
+      return setAlert({ type: 'error', message: 'Assigned Project Manager is mandatory so commercial sign-off stays tracked.' });
+    }
+    const validRows = directItems.filter(r => r.product_description && r.product_description.trim());
+    if (validRows.length === 0) {
+      return setAlert({ type: 'error', message: 'Add at least one item description before raising the direct ticket.' });
+    }
+
+    setDirectTicketSubmitting(true);
+    setAlert(null);
+    try {
+      const payload = {
+        project_code: directForm.project_code.trim(),
+        project_name: directForm.project_name.trim(),
+        creator_id: currentUserId,
+        creator_name: currentUserName,
+        creator_role: currentUserRole,
+        category: directForm.category,
+        assigned_project_manager_id: parseInt(directForm.assigned_project_manager_id),
+        assigned_site_manager_id: directForm.assigned_site_manager_id ? parseInt(directForm.assigned_site_manager_id) : null,
+        remarks: directForm.remarks || '',
+        items: validRows.map(r => ({
+          product_description: r.product_description.trim(),
+          make_brand: r.make_brand || '',
+          quantity: Math.max(1, parseInt(r.quantity) || 1),
+          item_type: r.item_type || 'Consumable',
+          purpose: r.purpose || 'Direct Purchase Procurement',
+          is_reimbursable: !!r.is_reimbursable
+        }))
+      };
+
+      const res = await axios.post(`${API_BASE_URL}/requisitions/purchase-direct`, payload);
+      const createdTicketNo = res.data?.ticket_number;
+
+      // Reset form cleanly
+      setDirectForm({
+        project_code: '',
+        project_name: '',
+        category: 'GOODS',
+        assigned_project_manager_id: '',
+        assigned_site_manager_id: '',
+        remarks: ''
+      });
+      setDirectItems([
+        {
+          product_description: '',
+          make_brand: '',
+          quantity: 1,
+          item_type: 'Consumable',
+          purpose: 'Direct Purchase Procurement',
+          is_reimbursable: false
+        }
+      ]);
+
+      fetchDirectTicketMetadata();
+      setActiveTab('sourcing');
+      const updatedQueue = await fetchPendingSourcing();
+      const createdObj = updatedQueue.find(t => t.ticket_number === createdTicketNo);
+      if (createdObj) {
+        await openSourcingTicket(createdObj);
+      }
+
+      setAlert({
+        type: 'success',
+        message: `Direct Ticket ${createdTicketNo} created (Origin: Purchase Direct)! Ready below for ARC Drawdown or Vendor Quotations.`
+      });
+    } catch (err) {
+      setAlert({
+        type: 'error',
+        message: err.response?.data?.detail || 'Failed to create direct ticket.'
+      });
+    } finally {
+      setDirectTicketSubmitting(false);
+    }
+  };
+
   // 🎯 CREATE NEW ARC CONTRACT IN VAULT
   const handleCreateArcContract = async (e) => {
     e.preventDefault();
@@ -600,7 +779,6 @@ export default function PurchaseExecutiveDashboard({ currentUser }) {
         setSelectedTicket(null);
         fetchPendingSourcing();
       } else {
-        // Refresh remaining items on ticket if multi-row
         openSourcingTicket(selectedTicket);
       }
     } catch (err) {
@@ -787,6 +965,24 @@ export default function PurchaseExecutiveDashboard({ currentUser }) {
     );
   };
 
+  const renderOriginBadge = (originSource) => {
+    if (originSource === 'Purchase Direct') {
+      return (
+        <span className="inline-flex items-center gap-1 text-[9px] font-black uppercase bg-emerald-100 text-emerald-800 border border-emerald-200 px-1.5 py-0.5 rounded">
+          <Zap size={9} /> Purchase Direct
+        </span>
+      );
+    }
+    if (originSource === 'Manager Fast-Track') {
+      return (
+        <span className="inline-flex items-center gap-1 text-[9px] font-black uppercase bg-purple-100 text-purple-800 border border-purple-200 px-1.5 py-0.5 rounded">
+          <Zap size={9} /> Manager Fast-Track
+        </span>
+      );
+    }
+    return null;
+  };
+
   const primaryLine = historyPoItems[0] || {};
   const currentYear = new Date().getFullYear();
   const nextYear = currentYear + 1;
@@ -795,13 +991,21 @@ export default function PurchaseExecutiveDashboard({ currentUser }) {
   return (
     <div className="space-y-6 pb-12 sm:px-2 md:px-4 lg:px-0">
       
-      {/* 🎯 DATALIST FOR SELF LEARNING DROPDOWNS */}
+      {/* 🎯 DATALISTS FOR SELF LEARNING & AUTO-FILL DROPDOWNS */}
       <datalist id="dynamic-material-types">
         {dynamicMaterialTypes.map((type, idx) => <option key={idx} value={type} />)}
       </datalist>
 
       <datalist id="arc-vendor-master-list">
         {vendors.map(v => <option key={v.id} value={v.name} />)}
+      </datalist>
+
+      <datalist id="purchase-direct-project-codes">
+        {registeredProjects.map((p, idx) => (
+          <option key={idx} value={p.project_code}>
+            {p.project_name}
+          </option>
+        ))}
       </datalist>
 
       {/* 🎯 5-DAY PRE-DUE MILESTONE PAYMENT ALERT POP-UP MODAL */}
@@ -812,7 +1016,7 @@ export default function PurchaseExecutiveDashboard({ currentUser }) {
               <div className="flex items-center gap-2.5">
                 <BellRing size={20} className="animate-bounce" />
                 <div>
-                  <h3 className="font-black text-sm uppercase tracking-wider"> Payment Clause Alert — 5-Day Balance Window!</h3>
+                  <h3 className="font-black text-sm uppercase tracking-wider">Payment Clause Alert — 5-Day Balance Window!</h3>
                   <p className="text-[11px] text-amber-50 font-medium">
                     Pending milestone balance is approaching its due date (runs independent of GRN). Forward to PM for Accounts clearance.
                   </p>
@@ -1040,13 +1244,17 @@ export default function PurchaseExecutiveDashboard({ currentUser }) {
       <div className="flex flex-col lg:flex-row justify-between items-start lg:items-center border-b border-slate-200 pb-5 gap-4 print:hidden">
         <div>
           <h1 className="text-xl md:text-2xl font-extrabold text-[#2c2a57] tracking-tight">Procurement Sourcing Hub</h1>
-          <p className="text-xs md:text-sm text-slate-500 font-medium mt-1">Manage ARC fixed-rate drawdowns, milestone payment clauses, and competitive vendor bids</p>
+          <p className="text-xs md:text-sm text-slate-500 font-medium mt-1">Raise direct Purchase tickets, manage ARC drawdowns, milestone clauses, and supplier bids</p>
         </div>
         
         <div className="w-full lg:w-auto overflow-x-auto pb-1 lg:pb-0">
           <div className="flex gap-1.5 bg-slate-100 p-1.5 rounded-xl border border-slate-200 w-max min-w-full">
             <Button variant={activeTab === 'sourcing' ? 'primary' : 'ghost'} onClick={() => switchTab('sourcing')} className="text-[11px] md:text-xs py-2 px-3 flex-1 whitespace-nowrap">
               <ShoppingCart size={14} className="mr-1.5 inline" /> <span>Sourcing Inbox ({sourcingTickets.length})</span>
+            </Button>
+
+            <Button variant={activeTab === 'direct_ticket' ? 'primary' : 'ghost'} onClick={() => switchTab('direct_ticket')} className="text-[11px] md:text-xs py-2 px-3 flex-1 whitespace-nowrap">
+              <Zap size={14} className="mr-1.5 inline" /> <span>Raise Direct Ticket</span>
             </Button>
 
             <Button variant={activeTab === 'arc_vault' ? 'primary' : 'ghost'} onClick={() => switchTab('arc_vault')} className="text-[11px] md:text-xs py-2 px-3 flex-1 whitespace-nowrap">
@@ -1080,6 +1288,245 @@ export default function PurchaseExecutiveDashboard({ currentUser }) {
       )}
 
       {/* ============================================================== */}
+      {/* 🎯 UPDATE #3 VIEW: RAISE DIRECT TICKET BY PURCHASE             */}
+      {/* ============================================================== */}
+      {activeTab === 'direct_ticket' && (
+        <div className="max-w-5xl space-y-6 animate-in fade-in duration-300 print:hidden">
+          <Card className="overflow-hidden border-slate-200 shadow-sm bg-white">
+            <div className="bg-[#2c2a57] p-4 sm:p-5 text-white flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="flex items-center gap-3">
+                <div className="bg-emerald-500/20 p-2.5 rounded-xl text-emerald-400 shrink-0">
+                  <Zap size={20} />
+                </div>
+                <div>
+                  <h2 className="font-extrabold text-sm sm:text-base uppercase tracking-wider">Raise Direct Procurement Ticket (Origin: Purchase Direct)</h2>
+                  <p className="text-[11px] text-slate-300 mt-0.5">
+                    Create a requisition directly from the Purchase Desk without waiting on Site Coordinator vetting. Mandatory PM commercial governance stays enforced.
+                  </p>
+                </div>
+              </div>
+              <span className="text-[10px] font-black uppercase bg-emerald-500 text-white px-2.5 py-1 rounded-full shrink-0 w-max">
+                Fast-Tracks to Sourcing Inbox
+              </span>
+            </div>
+
+            <form onSubmit={handleCreateDirectTicketSubmit} className="p-5 sm:p-6 space-y-6">
+              {/* PROJECT, CATEGORY & PM ROUTING */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4 bg-slate-50 p-4 rounded-xl border border-slate-200">
+                <div>
+                  <label className="block text-[10px] font-bold text-slate-600 uppercase mb-1">Project Code *</label>
+                  <input
+                    list="purchase-direct-project-codes"
+                    required
+                    value={directForm.project_code}
+                    onChange={(e) => handleDirectProjectCodeChange(e.target.value)}
+                    placeholder="Select existing or type code..."
+                    className="w-full bg-white border border-slate-300 rounded-lg px-3 py-2 text-xs font-bold text-[#2c2a57] outline-none focus:border-[#2c2a57]"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-[10px] font-bold text-slate-600 uppercase mb-1">Project Name *</label>
+                  <input
+                    type="text"
+                    required
+                    value={directForm.project_name}
+                    onChange={(e) => setDirectForm(prev => ({ ...prev, project_name: e.target.value }))}
+                    placeholder="Auto-fills or enter project site name..."
+                    className="w-full bg-white border border-slate-300 rounded-lg px-3 py-2 text-xs font-semibold text-slate-800 outline-none focus:border-[#2c2a57]"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-[10px] font-bold text-slate-600 uppercase mb-1">Procurement Category *</label>
+                  <select
+                    value={directForm.category}
+                    onChange={(e) => setDirectForm(prev => ({ ...prev, category: e.target.value }))}
+                    className="w-full bg-white border border-slate-300 rounded-lg px-3 py-2 text-xs font-bold text-slate-800 outline-none focus:border-[#2c2a57]"
+                  >
+                    <option value="GOODS">GOODS — Materials & Safety Gear</option>
+                    <option value="VEHICLE">VEHICLE — Monthly Rental / Fleet</option>
+                    <option value="ACCOMMODATION">ACCOMMODATION — Guest House Lease</option>
+                    <option value="FOOD">FOOD — Catering & Mess Supply</option>
+                    <option value="SUBSCRIPTION">SUBSCRIPTION — Software & IT</option>
+                  </select>
+                </div>
+
+                <div>
+                  <label className="block text-[10px] font-bold text-[#0b9c54] uppercase mb-1">Assigned Project Manager (Mandatory) *</label>
+                  <select
+                    required
+                    value={directForm.assigned_project_manager_id}
+                    onChange={(e) => setDirectForm(prev => ({ ...prev, assigned_project_manager_id: e.target.value }))}
+                    className="w-full bg-emerald-50/50 border border-emerald-300 rounded-lg px-3 py-2 text-xs font-bold text-emerald-950 outline-none focus:border-[#0b9c54]"
+                  >
+                    <option value="">-- Select Project Manager --</option>
+                    {projectManagers.map(pm => (
+                      <option key={pm.id} value={pm.id}>
+                        {pm.name} ({pm.empcode || pm.email})
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div>
+                  <label className="block text-[10px] font-bold text-slate-500 uppercase mb-1">Site Manager Reference (Optional)</label>
+                  <select
+                    value={directForm.assigned_site_manager_id}
+                    onChange={(e) => setDirectForm(prev => ({ ...prev, assigned_site_manager_id: e.target.value }))}
+                    className="w-full bg-white border border-slate-300 rounded-lg px-3 py-2 text-xs font-semibold text-slate-700 outline-none focus:border-[#2c2a57]"
+                  >
+                    <option value="">-- None / Direct Head Office --</option>
+                    {siteManagers.map(sm => (
+                      <option key={sm.id} value={sm.id}>
+                        {sm.name} ({sm.empcode || sm.email})
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div>
+                  <label className="block text-[10px] font-bold text-slate-500 uppercase mb-1">Initiation Remarks / Reference</label>
+                  <input
+                    type="text"
+                    value={directForm.remarks}
+                    onChange={(e) => setDirectForm(prev => ({ ...prev, remarks: e.target.value }))}
+                    placeholder="e.g. Urgent verbal call-off from PM..."
+                    className="w-full bg-white border border-slate-300 rounded-lg px-3 py-2 text-xs text-slate-800 outline-none focus:border-[#2c2a57]"
+                  />
+                </div>
+              </div>
+
+              {/* LINE ITEMS BUILDER */}
+              <div className="space-y-3">
+                <div className="flex justify-between items-center border-b border-slate-200 pb-2">
+                  <span className="text-xs font-black uppercase text-[#2c2a57] tracking-wider">
+                    Line Items Specification ({directItems.length})
+                  </span>
+                  <button
+                    type="button"
+                    onClick={handleAddDirectItemRow}
+                    className="text-xs font-bold text-[#0b9c54] bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 px-3 py-1.5 rounded-lg flex items-center gap-1 transition-colors cursor-pointer"
+                  >
+                    <Plus size={14} /> Add Item Row
+                  </button>
+                </div>
+
+                <div className="space-y-3">
+                  {directItems.map((row, idx) => (
+                    <div key={idx} className="p-4 rounded-xl border border-slate-200 bg-slate-50/50 space-y-3 relative">
+                      <div className="flex justify-between items-center">
+                        <span className="text-[10px] font-black uppercase bg-[#2c2a57] text-white px-2 py-0.5 rounded font-mono">
+                          Item #{idx + 1}
+                        </span>
+                        {directItems.length > 1 && (
+                          <button
+                            type="button"
+                            onClick={() => handleRemoveDirectItemRow(idx)}
+                            className="text-slate-400 hover:text-rose-600 p-1 transition-colors"
+                          >
+                            <Trash2 size={14} />
+                          </button>
+                        )}
+                      </div>
+
+                      <div className="grid grid-cols-1 sm:grid-cols-12 gap-3">
+                        <div className="sm:col-span-5">
+                          <label className="block text-[9px] font-bold text-slate-500 uppercase mb-1">Item / Service Description *</label>
+                          <input
+                            type="text"
+                            required
+                            value={row.product_description}
+                            onChange={(e) => handleDirectItemChange(idx, 'product_description', e.target.value)}
+                            placeholder="e.g. Safety Helmet / Bolero Camper / Laptop..."
+                            className="w-full bg-white border border-slate-300 rounded-lg px-3 py-2 text-xs font-semibold text-slate-800 outline-none focus:border-[#2c2a57]"
+                          />
+                        </div>
+
+                        <div className="sm:col-span-3">
+                          <label className="block text-[9px] font-bold text-slate-500 uppercase mb-1">Make / Brand / Spec</label>
+                          <input
+                            type="text"
+                            value={row.make_brand}
+                            onChange={(e) => handleDirectItemChange(idx, 'make_brand', e.target.value)}
+                            placeholder="e.g. Karam PN501 / Dell"
+                            className="w-full bg-white border border-slate-300 rounded-lg px-3 py-2 text-xs text-slate-800 outline-none focus:border-[#2c2a57]"
+                          />
+                        </div>
+
+                        <div className="sm:col-span-2">
+                          <label className="block text-[9px] font-bold text-slate-500 uppercase mb-1">Qty *</label>
+                          <input
+                            type="number"
+                            min="1"
+                            required
+                            value={row.quantity}
+                            onChange={(e) => handleDirectItemChange(idx, 'quantity', e.target.value)}
+                            className="w-full bg-white border border-slate-300 rounded-lg px-3 py-2 text-xs font-black text-center text-slate-900 outline-none focus:border-[#2c2a57]"
+                          />
+                        </div>
+
+                        <div className="sm:col-span-2">
+                          <label className="block text-[9px] font-bold text-slate-500 uppercase mb-1">Type</label>
+                          <input
+                            list="dynamic-material-types"
+                            value={row.item_type}
+                            onChange={(e) => handleDirectItemChange(idx, 'item_type', e.target.value)}
+                            placeholder="Consumable"
+                            className="w-full bg-white border border-slate-300 rounded-lg px-2.5 py-2 text-xs font-bold text-slate-700 outline-none focus:border-[#2c2a57]"
+                          />
+                        </div>
+                      </div>
+
+                      <div className="grid grid-cols-1 sm:grid-cols-12 gap-3 items-center pt-1">
+                        <div className="sm:col-span-8">
+                          <label className="block text-[9px] font-bold text-slate-500 uppercase mb-1">Purpose / Site Justification</label>
+                          <input
+                            type="text"
+                            value={row.purpose}
+                            onChange={(e) => handleDirectItemChange(idx, 'purpose', e.target.value)}
+                            placeholder="e.g. Urgent mobilization requirement..."
+                            className="w-full bg-white border border-slate-300 rounded-lg px-3 py-1.5 text-xs text-slate-700 outline-none focus:border-[#2c2a57]"
+                          />
+                        </div>
+
+                        <div className="sm:col-span-4 pt-3 sm:pt-4">
+                          <label className="flex items-center justify-between bg-amber-50/70 border border-amber-200 px-3 py-1.5 rounded-lg cursor-pointer">
+                            <span className="text-[10px] font-black uppercase text-amber-900">Client Reimbursable?</span>
+                            <input
+                              type="checkbox"
+                              checked={!!row.is_reimbursable}
+                              onChange={(e) => handleDirectItemChange(idx, 'is_reimbursable', e.target.checked)}
+                              className="h-4 w-4 accent-[#0b9c54] cursor-pointer"
+                            />
+                          </label>
+                        </div>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+
+              <div className="pt-4 border-t border-slate-200 flex flex-col sm:flex-row justify-between sm:items-center gap-3">
+                <p className="text-[11px] text-slate-500 font-medium">
+                  Origin will be permanently stamped as <strong className="text-emerald-700">Purchase Direct ({currentUserName})</strong> and opened immediately in Sourcing Inbox.
+                </p>
+                <Button
+                  type="submit"
+                  variant="success"
+                  disabled={directTicketSubmitting}
+                  className="bg-[#0b9c54] hover:bg-emerald-600 text-xs py-2.5 px-6 shadow-sm w-full sm:w-auto"
+                >
+                  <Zap size={14} className="mr-1.5 inline" />
+                  {directTicketSubmitting ? 'Creating Direct Ticket...' : 'Create Ticket & Open in Sourcing'}
+                </Button>
+              </div>
+            </form>
+          </Card>
+        </div>
+      )}
+
+      {/* ============================================================== */}
       {/* VIEW A: ACTIVE SOURCING INBOX (WITH OPTION A ARC DRAWDOWN)      */}
       {/* ============================================================== */}
       {activeTab === 'sourcing' && (
@@ -1087,7 +1534,16 @@ export default function PurchaseExecutiveDashboard({ currentUser }) {
           
           {/* TICKETS LIST */}
           <div className="xl:col-span-4 space-y-3">
-            <h2 className="text-[10px] md:text-xs font-bold text-slate-400 uppercase tracking-widest px-1">Awaiting Bids & Verification</h2>
+            <div className="flex justify-between items-center px-1">
+              <h2 className="text-[10px] md:text-xs font-bold text-slate-400 uppercase tracking-widest">Awaiting Bids & Verification</h2>
+              <button
+                type="button"
+                onClick={() => switchTab('direct_ticket')}
+                className="text-[10px] font-black text-[#0b9c54] hover:underline flex items-center gap-1 cursor-pointer"
+              >
+                <Plus size={12} /> Direct Ticket
+              </button>
+            </div>
             {sourcingTickets.length === 0 ? (
               <Card className="p-6 text-center text-slate-400 border-dashed border-2 text-sm bg-white">Queue cleared.</Card>
             ) : (
@@ -1096,19 +1552,27 @@ export default function PurchaseExecutiveDashboard({ currentUser }) {
                 
                 return (
                   <div key={t.ticket_number} onClick={() => openSourcingTicket(t)} className={`p-4 rounded-xl border transition-all cursor-pointer block ${selectedTicket?.ticket_number === t.ticket_number ? 'bg-indigo-50/40 border-[#2c2a57] shadow-xs' : 'bg-white border-slate-200 hover:border-slate-300 hover:shadow-3xs'} ${isUsageIntercept ? 'border-l-4 border-l-amber-500' : ''}`}>
-                    <div className="flex justify-between items-center mb-2">
-                      <span className="font-mono text-[#2c2a57] font-black text-xs md:text-sm">{t.ticket_number}</span>
-                      <span className={`text-[9px] font-black px-2 py-0.5 rounded uppercase ${t.category === 'GOODS' ? 'bg-blue-100 text-blue-700' : t.category === 'VEHICLE' ? 'bg-amber-100 text-amber-700' : 'bg-purple-100 text-purple-700'}`}>{t.category}</span>
+                    <div className="flex justify-between items-center mb-1.5 gap-2">
+                      <div className="flex items-center gap-1.5 flex-wrap">
+                        <span className="font-mono text-[#2c2a57] font-black text-xs md:text-sm">{t.ticket_number}</span>
+                        {renderOriginBadge(t.origin_source)}
+                      </div>
+                      <span className={`text-[9px] font-black px-2 py-0.5 rounded uppercase shrink-0 ${t.category === 'GOODS' ? 'bg-blue-100 text-blue-700' : t.category === 'VEHICLE' ? 'bg-amber-100 text-amber-700' : 'bg-purple-100 text-purple-700'}`}>{t.category}</span>
                     </div>
-                    <p className="text-[11px] md:text-xs font-semibold text-slate-600 truncate mb-2">{t.project_code} — {t.project_name}</p>
-                    
-                    {isUsageIntercept ? (
-                      <span className="text-[10px] font-black text-amber-700 bg-amber-50 border border-amber-200 px-2 py-1 rounded-md flex items-center gap-1.5 w-max shadow-3xs">
-                        <AlertTriangle size={12}/> Variable Usage Verification
-                      </span>
-                    ) : (
-                      <StatusBadge status={t.status} />
+                    <p className="text-[11px] md:text-xs font-semibold text-slate-600 truncate">{t.project_code} — {t.project_name}</p>
+                    {t.project_manager && (
+                      <p className="text-[10px] text-slate-400 font-mono mt-0.5 mb-2">PM: {t.project_manager}</p>
                     )}
+                    
+                    <div className="mt-2">
+                      {isUsageIntercept ? (
+                        <span className="text-[10px] font-black text-amber-700 bg-amber-50 border border-amber-200 px-2 py-1 rounded-md flex items-center gap-1.5 w-max shadow-3xs">
+                          <AlertTriangle size={12}/> Variable Usage Verification
+                        </span>
+                      ) : (
+                        <StatusBadge status={t.status} />
+                      )}
+                    </div>
                   </div>
                 );
               })
@@ -1176,8 +1640,14 @@ export default function PurchaseExecutiveDashboard({ currentUser }) {
                       <div className="flex items-center space-x-3">
                         <div className="bg-indigo-900/10 p-2.5 rounded-lg text-[#2c2a57] shrink-0"><ShoppingCart size={18} /></div>
                         <div>
-                          <h2 className="font-bold text-[#2c2a57] text-xs md:text-sm uppercase tracking-wider">{selectedTicket.category} Sourcing Specification Terminal</h2>
-                          <p className="text-[10px] md:text-xs text-slate-500 font-mono mt-0.5">{selectedTicket.ticket_number} • {selectedTicket.project_code} — {selectedTicket.project_name}</p>
+                          <div className="flex items-center gap-2 flex-wrap">
+                            <h2 className="font-bold text-[#2c2a57] text-xs md:text-sm uppercase tracking-wider">{selectedTicket.category} Sourcing Specification Terminal</h2>
+                            {renderOriginBadge(selectedTicket.origin_source)}
+                          </div>
+                          <p className="text-[10px] md:text-xs text-slate-500 font-mono mt-0.5">
+                            {selectedTicket.ticket_number} • {selectedTicket.project_code} — {selectedTicket.project_name}
+                            {selectedTicket.project_manager ? ` • PM: ${selectedTicket.project_manager}` : ''}
+                          </p>
                         </div>
                       </div>
                       <Button variant="success" onClick={handlePushToManagement} disabled={loading} className="text-xs py-2 shadow-sm w-full sm:w-auto">
@@ -1189,7 +1659,6 @@ export default function PurchaseExecutiveDashboard({ currentUser }) {
                       {items.map((item) => {
                         const arcSel = itemArcSelections[item.item_index] || {};
                         const selectedArcObj = activeValidArcs.find(a => String(a.id) === String(arcSel.arc_id));
-
                         return (
                           <Card key={item.item_index} className="overflow-hidden border-slate-200 shadow-xs">
                             <div className="bg-slate-50 border-b border-slate-200 p-3 md:p-4 flex flex-col md:flex-row justify-between md:items-center gap-3">
@@ -1412,7 +1881,7 @@ export default function PurchaseExecutiveDashboard({ currentUser }) {
                                           </div>
                                         </div>
 
-                                        {/* 🎯 NEW: STRUCTURED MILESTONE PAYMENT TERMS (INDEPENDENT OF GRN) */}
+                                        {/* 🎯 STRUCTURED MILESTONE PAYMENT TERMS (INDEPENDENT OF GRN) */}
                                         <div className="bg-amber-50/60 border border-amber-200 rounded-xl p-3 grid grid-cols-1 sm:grid-cols-3 gap-3">
                                           <div>
                                             <label className="block text-[9px] md:text-[10px] font-bold text-amber-800 uppercase mb-1">Advance Payment (%)</label>
@@ -1613,7 +2082,6 @@ export default function PurchaseExecutiveDashboard({ currentUser }) {
                   <p className="text-[11px] text-slate-300">Lock fixed rates & quantity pools so site drawdowns skip PO sourcing</p>
                 </div>
               </div>
-
               <form onSubmit={handleCreateArcContract} className="p-5 space-y-4 bg-white">
                 <div>
                   <label className="block text-[10px] font-bold text-slate-500 uppercase mb-1">Vendor Company Name *</label>
@@ -1636,7 +2104,6 @@ export default function PurchaseExecutiveDashboard({ currentUser }) {
                     className="w-full bg-slate-50 border border-slate-200 rounded-xl px-3.5 py-2 text-xs font-semibold text-slate-800 outline-none focus:bg-white focus:border-[#2c2a57]"
                   />
                 </div>
-
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                   <Input
                     label="Contracted Product / Item *"
@@ -1652,7 +2119,6 @@ export default function PurchaseExecutiveDashboard({ currentUser }) {
                     placeholder="e.g. Karam PN501"
                   />
                 </div>
-
                 <div className="grid grid-cols-3 gap-3">
                   <Input
                     label="Fixed Unit Rate (₹) *"
@@ -1680,7 +2146,6 @@ export default function PurchaseExecutiveDashboard({ currentUser }) {
                     placeholder="e.g. 500"
                   />
                 </div>
-
                 <div className="grid grid-cols-2 gap-3">
                   <Input
                     label="Valid From *"
@@ -1697,7 +2162,6 @@ export default function PurchaseExecutiveDashboard({ currentUser }) {
                     onChange={(e) => setArcForm(prev => ({ ...prev, valid_until: e.target.value }))}
                   />
                 </div>
-
                 <div className="grid grid-cols-2 gap-3 bg-amber-50/50 p-3 rounded-xl border border-amber-200">
                   <Input
                     label="Advance %"
@@ -1736,7 +2200,6 @@ export default function PurchaseExecutiveDashboard({ currentUser }) {
                     />
                   </div>
                 </div>
-
                 <div>
                   <label className="block text-[10px] font-bold text-slate-500 uppercase mb-1">Attach Signed ARC Agreement (PDF / Image)</label>
                   <input
@@ -1747,7 +2210,6 @@ export default function PurchaseExecutiveDashboard({ currentUser }) {
                     className="w-full text-xs file:mr-3 file:py-1.5 file:px-3 file:rounded-lg file:border-0 file:bg-indigo-50 file:text-indigo-700 file:font-bold border border-slate-200 rounded-xl p-1.5"
                   />
                 </div>
-
                 <Button type="submit" variant="success" disabled={loading} className="w-full py-2.5 text-xs bg-[#0b9c54] hover:bg-emerald-600 shadow-sm">
                   <Plus size={14} className="mr-1.5 inline" /> {loading ? 'Saving Contract...' : 'Save ARC to Master Vault'}
                 </Button>
@@ -1768,7 +2230,6 @@ export default function PurchaseExecutiveDashboard({ currentUser }) {
                   const pctLeft = arc.total_quantity > 0 ? Math.round((arc.remaining_quantity / arc.total_quantity) * 100) : 0;
                   const todayStr = new Date().toISOString().split('T')[0];
                   const isExpired = arc.valid_until && arc.valid_until < todayStr;
-
                   return (
                     <Card key={arc.id} className="p-4 bg-white border-slate-200 shadow-xs flex flex-col justify-between space-y-4">
                       <div>
@@ -1786,7 +2247,6 @@ export default function PurchaseExecutiveDashboard({ currentUser }) {
                             {isExpired ? 'Expired' : arc.remaining_quantity === 0 ? 'Exhausted' : 'Active ARC'}
                           </span>
                         </div>
-
                         <div className="mt-3 space-y-2">
                           <div className="flex justify-between text-xs">
                             <span className="font-bold text-slate-500">Fixed Rate:</span>
@@ -1807,7 +2267,6 @@ export default function PurchaseExecutiveDashboard({ currentUser }) {
                           </p>
                         </div>
                       </div>
-
                       <div className="pt-2 border-t border-slate-100 flex justify-between items-center gap-2">
                         {arc.contract_file_url ? (
                           <button
@@ -1818,7 +2277,6 @@ export default function PurchaseExecutiveDashboard({ currentUser }) {
                             <ExternalLink size={11} /> Contract PDF
                           </button>
                         ) : <span className="text-[10px] text-slate-400 italic">No PDF attached</span>}
-
                         <button
                           type="button"
                           onClick={() => openArcDrawdownHistory(arc)}
@@ -1854,7 +2312,6 @@ export default function PurchaseExecutiveDashboard({ currentUser }) {
               {balanceAlerts.length} Active Milestone POs
             </span>
           </div>
-
           {balanceAlerts.length === 0 ? (
             <Card className="p-12 text-center text-slate-400 border-dashed border-2 bg-white text-sm">
               No pending milestone balance payments currently due or approaching deadline.
@@ -1864,7 +2321,6 @@ export default function PurchaseExecutiveDashboard({ currentUser }) {
               {balanceAlerts.map(item => {
                 const isUrgent = Number(item.days_left) <= 5;
                 const pForm = balancePacketForms[item.po_number] || {};
-
                 return (
                   <Card key={item.po_number} className={`p-0 overflow-hidden bg-white shadow-sm border ${isUrgent ? 'border-rose-300' : 'border-slate-200'} flex flex-col justify-between`}>
                     <div>
@@ -1889,13 +2345,11 @@ export default function PurchaseExecutiveDashboard({ currentUser }) {
                             : `${item.days_left} Days Left`}
                         </span>
                       </div>
-
                       <div className="p-4 space-y-3 text-xs">
                         <div>
                           <p className="font-black text-[#2c2a57] text-sm">{item.project_code} — {item.project_name}</p>
                           <p className="font-semibold text-slate-600 mt-0.5">Vendor: {item.vendor_name} • PM: {item.project_manager || 'Assigned PM'}</p>
                         </div>
-
                         <div className="grid grid-cols-3 gap-2 bg-slate-50 p-3 rounded-xl border border-slate-200">
                           <div>
                             <span className="text-[9px] font-bold text-slate-400 uppercase block">Total PO</span>
@@ -1910,13 +2364,11 @@ export default function PurchaseExecutiveDashboard({ currentUser }) {
                             <span className="font-mono font-black text-rose-600">₹{Number(item.remaining_balance || 0).toLocaleString('en-IN')}</span>
                           </div>
                         </div>
-
                         <div className="bg-indigo-50/50 p-2.5 rounded-lg border border-indigo-100 space-y-1 text-[11px]">
                           <p><strong>Clause:</strong> {item.payment_terms} (Due Date: <strong>{item.due_date}</strong>)</p>
                           <p><strong>Prior Advance History:</strong> UTR {item.utr_no || 'Recorded'} on {item.payment_date || 'N/A'}</p>
                           <p><strong>Current Site / GRN Status:</strong> {item.ticket_status} *(Payment due independent of GRN)*</p>
                         </div>
-
                         <div className="flex flex-wrap gap-2">
                           {item.proforma_invoice_url && (
                             <button
@@ -1939,7 +2391,6 @@ export default function PurchaseExecutiveDashboard({ currentUser }) {
                         </div>
                       </div>
                     </div>
-
                     <div className="p-4 bg-slate-50 border-t border-slate-100 space-y-2.5">
                       {item.pm_approval_requested ? (
                         <div className="text-center text-xs font-bold text-indigo-700 bg-indigo-50 border border-indigo-200 py-2 rounded-lg">
@@ -2013,8 +2464,11 @@ export default function PurchaseExecutiveDashboard({ currentUser }) {
             ) : (
               history.map((ticket, i) => (
                 <div key={i} onClick={() => openHistoryTicket(ticket)} className={`p-4 rounded-xl border transition-all cursor-pointer block ${selectedHistoryTicket?.ticket_number === ticket.ticket_number ? 'bg-indigo-50/40 border-[#2c2a57] shadow-xs' : 'bg-white border-slate-200 hover:border-slate-300 hover:shadow-3xs'}`}>
-                  <div className="flex justify-between items-center mb-1">
-                    <span className="font-mono text-[#2c2a57] font-black text-xs md:text-sm">{ticket.ticket_number}</span>
+                  <div className="flex justify-between items-center mb-1 gap-2">
+                    <div className="flex items-center gap-1.5 flex-wrap">
+                      <span className="font-mono text-[#2c2a57] font-black text-xs md:text-sm">{ticket.ticket_number}</span>
+                      {renderOriginBadge(ticket.origin_source)}
+                    </div>
                     <StatusBadge status={ticket.status} />
                   </div>
                   <div className="text-[9px] md:text-[10px] font-bold text-slate-400 bg-slate-100 px-2 py-0.5 rounded border border-slate-200 uppercase tracking-tight w-max mb-2">Cost Center: {ticket.project_code}</div>
