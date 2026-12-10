@@ -3,7 +3,7 @@ import React, { useState, useEffect, useCallback } from 'react';
 import axios from 'axios';
 import { 
   LayoutDashboard, FileSpreadsheet, FileCheck, ShieldAlert, 
-  LogOut, ShoppingCart, CheckSquare, ShieldCheck, Building2, Zap, Landmark, Receipt
+  LogOut, ShoppingCart, CheckSquare, ShieldCheck, Building2, Zap, Landmark, Receipt, FolderKanban
 } from 'lucide-react';
 import { Link, useLocation } from 'react-router-dom';
 
@@ -25,6 +25,7 @@ export default function Sidebar({ isMobileOpen, setIsMobileOpen, userSession, se
     coordinator_queries: 0,
     pending_invoice_generation: 0,
     pending_client_recovery: 0,
+    pending_project_closures: 0,
     accounts_total: 0,
     invoice_recovery_total: 0
   });
@@ -39,6 +40,7 @@ export default function Sidebar({ isMobileOpen, setIsMobileOpen, userSession, se
       const data = res.data || {};
       setCounts({
         ...data,
+        pending_project_closures: data.pending_project_closures || 0,
         accounts_total: (data.pending_disbursements || 0) + (data.pending_employee_claims || 0),
         invoice_recovery_total: (data.pending_invoice_generation || 0) + (data.pending_client_recovery || 0)
       });
@@ -75,35 +77,43 @@ export default function Sidebar({ isMobileOpen, setIsMobileOpen, userSession, se
       case 'Site Coordinator':
         return [
           { name: 'Field Workspace', path: '/field-workspace', icon: FileSpreadsheet, badgeKey: 'coordinator_queries', badgeColor: 'bg-rose-500 text-white' },
+          { name: 'Projects & Closure', path: '/projects', icon: FolderKanban, badgeKey: 'pending_project_closures', badgeColor: 'bg-indigo-600 text-white' },
         ];
+
       case 'Site Manager':
         return [
           { name: 'Vetting Gateway', path: '/vetting-gateway', icon: ShieldAlert, badgeKey: 'pending_vetting', badgeColor: 'bg-amber-500 text-white' },
+          { name: 'Projects & Closure', path: '/projects', icon: FolderKanban, badgeKey: 'pending_project_closures', badgeColor: 'bg-indigo-600 text-white' },
         ];
+
       case 'Purchase Executive':
         return [
           { name: 'Sourcing Hub', path: '/sourcing-hub', icon: ShoppingCart, badgeKey: 'pending_sourcing', badgeColor: 'bg-indigo-600 text-white' },
           { name: 'PO Distribution', path: '/pos', icon: FileCheck, badgeKey: 'pending_signature', badgeColor: 'bg-[#2c2a57] text-white' },
           { name: 'Master PO Ledger', path: '/po-ledger', icon: FileSpreadsheet, badgeKey: 'po_ledger_alerts', badgeColor: 'bg-rose-600 text-white' },
+          { name: 'Projects & Closure', path: '/projects', icon: FolderKanban, badgeKey: 'pending_project_closures', badgeColor: 'bg-purple-600 text-white' },
           { name: 'Invoice & Recovery Desk', path: '/invoice-recovery', icon: Receipt, badgeKey: 'invoice_recovery_total', badgeColor: 'bg-amber-500 text-white' },
           { name: 'Vendor Directory', path: '/vendors', icon: Building2 }, 
           { name: 'IT Control Center', path: '/admin', icon: ShieldCheck }
         ];
+
       case 'Project Manager':
         return [
           { name: 'Commercial Approvals', path: '/commercial-approvals', icon: CheckSquare, badgeKey: 'pending_approvals', badgeColor: 'bg-amber-500 text-white' },
           { name: 'Technical Vetting', path: '/vetting', icon: ShieldAlert, badgeKey: 'pending_vetting', badgeColor: 'bg-indigo-600 text-white' },
           { name: 'Direct Procurement', path: '/direct-request', icon: Zap },
+          { name: 'Projects & Closure', path: '/projects', icon: FolderKanban, badgeKey: 'pending_project_closures', badgeColor: 'bg-rose-600 text-white' },
           { name: 'Master PO Ledger', path: '/po-ledger', icon: FileCheck, badgeKey: 'po_ledger_alerts', badgeColor: 'bg-rose-600 text-white' },
           { name: 'Invoice & Recovery Desk', path: '/invoice-recovery', icon: Receipt, badgeKey: 'invoice_recovery_total', badgeColor: 'bg-amber-500 text-white' },
         ];
       
-      // 🎯 Accounts / Finance Team includes Accounts Desk + Invoice & Recovery Desk + Master PO Ledger
+      // 🎯 Accounts / Finance Team includes Accounts Desk + Projects & Closure + Invoice & Recovery Desk + Master PO Ledger
       case 'Accounts Executive':
       case 'Accounts':
       case 'Finance Manager':
         return [
           { name: 'Accounts Desk', path: '/accounts-desk', icon: Landmark, badgeKey: 'accounts_total', badgeColor: 'bg-[#0b9c54] text-white' },
+          { name: 'Projects & Closure', path: '/projects', icon: FolderKanban, badgeKey: 'pending_project_closures', badgeColor: 'bg-rose-600 text-white' },
           { name: 'Invoice & Recovery Desk', path: '/invoice-recovery', icon: Receipt, badgeKey: 'invoice_recovery_total', badgeColor: 'bg-amber-500 text-white' }, 
           { name: 'Master PO Ledger', path: '/po-ledger', icon: FileSpreadsheet, badgeKey: 'po_ledger_alerts', badgeColor: 'bg-rose-600 text-white' },
         ];
@@ -112,18 +122,21 @@ export default function Sidebar({ isMobileOpen, setIsMobileOpen, userSession, se
       case 'Invoice Team':
         return [
           { name: 'Invoice & Recovery Desk', path: '/invoice-recovery', icon: Receipt, badgeKey: 'invoice_recovery_total', badgeColor: 'bg-amber-500 text-white' },
+          { name: 'Projects & Closure', path: '/projects', icon: FolderKanban },
           { name: 'Master PO Ledger', path: '/po-ledger', icon: FileSpreadsheet },
         ];
 
       case 'IT Manager':
         return [
           { name: 'Direct Procurement', path: '/direct-procurement', icon: Zap },
+          { name: 'Projects & Closure', path: '/projects', icon: FolderKanban },
           { name: 'Master PO Ledger', path: '/po-ledger', icon: FileCheck, badgeKey: 'po_ledger_alerts', badgeColor: 'bg-rose-600 text-white' },
         ];
       
       case 'Director':
         return [
           { name: 'Corporate Approvals', path: '/corporate-approvals', icon: CheckSquare, badgeKey: 'pending_approvals', badgeColor: 'bg-amber-500 text-white' },
+          { name: 'Projects & Closure', path: '/projects', icon: FolderKanban, badgeKey: 'pending_project_closures', badgeColor: 'bg-rose-600 text-white' },
           { name: 'Invoice & Recovery Desk', path: '/invoice-recovery', icon: Receipt, badgeKey: 'invoice_recovery_total', badgeColor: 'bg-amber-500 text-white' },
           { name: 'Master PO Ledger', path: '/po-ledger', icon: FileCheck, badgeKey: 'po_ledger_alerts', badgeColor: 'bg-rose-600 text-white' },
         ];
@@ -131,6 +144,7 @@ export default function Sidebar({ isMobileOpen, setIsMobileOpen, userSession, se
       case 'Admin':
         return [
           { name: 'IT Control Center', path: '/admin', icon: ShieldCheck },
+          { name: 'Projects & Closure', path: '/projects', icon: FolderKanban, badgeKey: 'pending_project_closures', badgeColor: 'bg-rose-600 text-white' },
           { name: 'Invoice & Recovery Desk', path: '/invoice-recovery', icon: Receipt, badgeKey: 'invoice_recovery_total', badgeColor: 'bg-amber-500 text-white' },
           { name: 'Direct Procurement', path: '/direct-procurement', icon: Zap }
         ];  

@@ -62,21 +62,18 @@ def get_ist_time():
 # 🎯 SAFE SCHEMA AUTO-MIGRATION (Update #1 + Update #2 + Update #3 Schema)
 # =========================================================================
 def ensure_system_schema():
-
-    """Safely creates ARC tables and adds Update #1, #2 & #3 columns without breaking existing data."""
+    """Safely creates ARC, Notification & Project Closure tables and columns without breaking existing data."""
     db = SessionLocal()
     try:
         ticket_table = getattr(models.MaterialTicket, "__tablename__", "material_tickets")
         exp_table = getattr(models.ExpenseClaim, "__tablename__", "expense_claims")
         quote_table = getattr(models.Quotation, "__tablename__", "quotations")
         po_table = getattr(models.PurchaseOrder, "__tablename__", "purchase_orders")
-
         ddl_statements = [
             # Update #3: MaterialTicket Direct Origin & Creator columns
             f"ALTER TABLE {ticket_table} ADD COLUMN IF NOT EXISTS origin_source VARCHAR(100) DEFAULT 'Site Coordinator'",
             f"ALTER TABLE {ticket_table} ADD COLUMN IF NOT EXISTS created_by_name VARCHAR(255)",
             f"ALTER TABLE {ticket_table} ADD COLUMN IF NOT EXISTS created_by_role VARCHAR(100)",
-
             # Update #1: ExpenseClaim columns
             f"ALTER TABLE {exp_table} ADD COLUMN IF NOT EXISTS expense_type VARCHAR(50) DEFAULT 'Employee'",
             f"ALTER TABLE {exp_table} ADD COLUMN IF NOT EXISTS project_name VARCHAR(255)",
@@ -89,13 +86,11 @@ def ensure_system_schema():
             f"ALTER TABLE {exp_table} ADD COLUMN IF NOT EXISTS pm_approved_at TIMESTAMP",
             f"ALTER TABLE {exp_table} ADD COLUMN IF NOT EXISTS submitted_by_id INTEGER",
             f"ALTER TABLE {exp_table} ADD COLUMN IF NOT EXISTS submitted_by_name VARCHAR(255)",
-
             # Update #2: Quotation milestone & ARC link columns
             f"ALTER TABLE {quote_table} ADD COLUMN IF NOT EXISTS advance_percentage FLOAT DEFAULT 0.0",
             f"ALTER TABLE {quote_table} ADD COLUMN IF NOT EXISTS balance_due_days INTEGER DEFAULT 0",
             f"ALTER TABLE {quote_table} ADD COLUMN IF NOT EXISTS arc_id INTEGER",
             f"ALTER TABLE {quote_table} ADD COLUMN IF NOT EXISTS arc_number VARCHAR(100)",
-
             # Update #2: PurchaseOrder ARC & Milestone Balance PM Gate columns
             f"ALTER TABLE {po_table} ADD COLUMN IF NOT EXISTS arc_id INTEGER",
             f"ALTER TABLE {po_table} ADD COLUMN IF NOT EXISTS arc_number VARCHAR(100)",
@@ -105,7 +100,6 @@ def ensure_system_schema():
             f"ALTER TABLE {po_table} ADD COLUMN IF NOT EXISTS balance_pm_status VARCHAR(50) DEFAULT 'NONE'",
             f"ALTER TABLE {po_table} ADD COLUMN IF NOT EXISTS balance_invoice_url TEXT",
             f"ALTER TABLE {po_table} ADD COLUMN IF NOT EXISTS balance_remarks TEXT",
-
             # Update #4: Persistent In-App Notifications Table
             """
             CREATE TABLE IF NOT EXISTS system_notifications (
@@ -120,7 +114,6 @@ def ensure_system_schema():
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
             """,
-
             # Update #2: Annual Rate Contracts (ARC) Master Table
             """
             CREATE TABLE IF NOT EXISTS rate_contracts (
@@ -148,7 +141,6 @@ def ensure_system_schema():
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
             """,
-
             # Update #2: ARC Drawdown Ledger Table
             """
             CREATE TABLE IF NOT EXISTS rate_contract_drawdowns (
@@ -169,9 +161,35 @@ def ensure_system_schema():
                 created_by VARCHAR(255),
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
+            """,
+            # Update #5: 3-Step Project Closure & Financial Hard-Lock Table
+            """
+            CREATE TABLE IF NOT EXISTS project_closures (
+                id SERIAL PRIMARY KEY,
+                project_code VARCHAR(100) UNIQUE NOT NULL,
+                project_name VARCHAR(255),
+                status VARCHAR(100) DEFAULT 'Active',
+                origin_source VARCHAR(100) DEFAULT 'Site Initiated Closure',
+                requested_by_id INTEGER,
+                requested_by_name VARCHAR(255),
+                requested_by_role VARCHAR(100),
+                handover_date VARCHAR(50),
+                deposit_recovery_notes TEXT,
+                request_remarks TEXT,
+                requested_at TIMESTAMP,
+                assigned_pm_id INTEGER,
+                pm_approved_by VARCHAR(255),
+                pm_remarks TEXT,
+                pm_approved_at TIMESTAMP,
+                finalized_by VARCHAR(255),
+                finalized_role VARCHAR(100),
+                final_remarks TEXT,
+                finalized_at TIMESTAMP,
+                terminated_leases_count INTEGER DEFAULT 0,
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
             """
         ]
-
         for stmt in ddl_statements:
             try:
                 db.execute(text(stmt))
@@ -182,6 +200,98 @@ def ensure_system_schema():
         logger.warning(f"Schema check skipped or already up to date: {str(e)}")
     finally:
         db.close()
+
+
+def get_project_closure_map(db: Session) -> dict:
+    """Returns a case-normalized dict mapping UPPER(project_code) -> project_closures row dict."""
+    try:
+        rows = db.execute(text("SELECT * FROM project_closures")).mappings().all()
+        return {str(r["project_code"]).strip().upper(): dict(r) for r in rows if r.get("project_code")}
+    except Exception:
+        db.rollback()
+        return {}
+
+
+def assert_project_is_open(db: Session, project_code: str):
+    """Hard-Stop Guard: Blocks any new requisitions, direct POs, or expense claims on a CLOSED project."""
+    if not project_code:
+        return
+    norm_code = project_code.strip().upper()
+    try:
+        row = db.execute(
+            text("SELECT status, finalized_by, finalized_at FROM project_closures WHERE UPPER(TRIM(project_code)) = :pcode"),
+            {"pcode": norm_code}
+        ).mappings().first()
+        if row and row.get("status") == "PROJECT CLOSED":
+            raise HTTPException(
+                status_code=400,
+                detail=f"Project {project_code.strip()} is permanently CLOSED & FINANCIALLY LOCKED. New material requests, leases, and site expense claims are blocked."
+            )
+    except HTTPException:
+        raise
+    except Exception:
+        db.rollback()
+
+
+def dispatch_closure_notifications(
+    db: Session,
+    background_tasks: BackgroundTasks,
+    recipient_user_ids: List[int],
+    notif_type: str,
+    title: str,
+    bell_message: str,
+    email_subject: str,
+    project_code: str,
+    project_name: str,
+    status_label: str
+):
+    """Sends persistent bell alerts (/projects) + simple emails for each Project Closure step."""
+    clean_ids = list({int(uid) for uid in recipient_user_ids if uid is not None})
+    if not clean_ids:
+        return
+    users = db.query(models.User).filter(
+        models.User.id.in_(clean_ids),
+        models.User.is_active == True
+    ).all()
+    seen_emails = set()
+    now_ist = get_ist_time()
+    for u in users:
+        try:
+            db.execute(
+                text("""
+                    INSERT INTO system_notifications (
+                        user_id, notif_type, title, message, reference_no, link, is_read, created_at
+                    ) VALUES (
+                        :uid, :ntype, :title, :msg, :refno, '/projects', FALSE, :cat
+                    )
+                """),
+                {
+                    "uid": u.id,
+                    "ntype": notif_type,
+                    "title": title,
+                    "msg": bell_message,
+                    "refno": project_code,
+                    "cat": now_ist
+                }
+            )
+        except Exception:
+            db.rollback()
+        if u.email and u.email not in seen_emails:
+            seen_emails.add(u.email)
+            background_tasks.add_task(
+                send_workflow_email,
+                recipient_email=u.email,
+                recipient_name=u.name,
+                subject=email_subject,
+                ticket_number=project_code,
+                project_name=f"{project_code} — {project_name}",
+                status=status_label
+            )
+    try:
+        db.commit()
+    except Exception:
+        db.rollback()
+
 
 def get_role_payment_link(role: str) -> str:
     """Routes each stakeholder role to the right screen when they click a payment alert."""
@@ -565,8 +675,10 @@ def get_dynamic_material_types(db: Session = Depends(get_db)):
 # 🏢 MASTER PROJECT REGISTRY ENDPOINT
 # -------------------------------------------------------------------
 @app.get("/api/projects", response_model=List[dict])
-def get_registered_projects(db: Session = Depends(get_db)):
-    """Fetch distinct existing project codes, names, and last assigned PM for auto-fill."""
+def get_registered_projects(include_closed: bool = False, db: Session = Depends(get_db)):
+    """Fetch distinct existing project codes, names, closure state, and last assigned PM for auto-fill."""
+    closure_map = get_project_closure_map(db)
+
     tickets = db.query(
         models.MaterialTicket.project_code,
         models.MaterialTicket.project_name,
@@ -575,12 +687,21 @@ def get_registered_projects(db: Session = Depends(get_db)):
     
     proj_map = {}
     for code, name, pm_id in tickets:
-        if code and name and code not in proj_map:
-            proj_map[code] = {
-                "project_code": code,
-                "project_name": name,
-                "default_pm_id": pm_id
-            }
+        if code and name:
+            norm = code.strip().upper()
+            if norm not in proj_map:
+                c_row = closure_map.get(norm, {})
+                c_status = c_row.get("status") or "Active"
+                is_closed = c_status == "PROJECT CLOSED"
+                if not include_closed and is_closed:
+                    continue
+                proj_map[norm] = {
+                    "project_code": code.strip(),
+                    "project_name": name.strip(),
+                    "default_pm_id": pm_id,
+                    "closure_status": c_status,
+                    "is_closed": is_closed
+                }
 
     if hasattr(models.ExpenseClaim, "project_name"):
         exp_projects = db.query(
@@ -588,15 +709,22 @@ def get_registered_projects(db: Session = Depends(get_db)):
             models.ExpenseClaim.project_name
         ).distinct().all()
         for code, name in exp_projects:
-            if code and name and code not in proj_map:
-                proj_map[code] = {
-                    "project_code": code,
-                    "project_name": name,
-                    "default_pm_id": None
-                }
-
+            if code and name:
+                norm = code.strip().upper()
+                if norm not in proj_map:
+                    c_row = closure_map.get(norm, {})
+                    c_status = c_row.get("status") or "Active"
+                    is_closed = c_status == "PROJECT CLOSED"
+                    if not include_closed and is_closed:
+                        continue
+                    proj_map[norm] = {
+                        "project_code": code.strip(),
+                        "project_name": name.strip(),
+                        "default_pm_id": None,
+                        "closure_status": c_status,
+                        "is_closed": is_closed
+                    }
     return list(proj_map.values())
-
 # -------------------------------------------------------------------
 # STAGE 1: SITE COORDINATOR & PURCHASE DIRECT ENTRY GATEWAY
 # -------------------------------------------------------------------
@@ -606,15 +734,16 @@ def raise_material_requisition(
     background_tasks: BackgroundTasks, 
     db: Session = Depends(get_db)
 ):
+    # 🎯 UPDATE #5 HARD-STOP: Block new material/lease requests on closed projects
+    assert_project_is_open(db, payload.project_code)
+
     ticket_number = f"REQ-2026-{random.randint(100000, 999999)}"
     
     site_mgr_id = int(payload.assigned_site_manager_id) if payload.assigned_site_manager_id not in [None, "", "null"] else None
     proj_mgr_id = int(payload.assigned_project_manager_id) if payload.assigned_project_manager_id not in [None, "", "null"] else None
-
     creator_user = db.query(models.User).filter(models.User.id == payload.coordinator_id).first()
     c_name = payload.created_by_name or (creator_user.name if creator_user else f"User ID: {payload.coordinator_id}")
     c_role = payload.created_by_role or (creator_user.role if creator_user else "Site Coordinator")
-
     if payload.origin_source:
         origin_label = payload.origin_source
     elif payload.is_manager_direct_route:
@@ -629,8 +758,8 @@ def raise_material_requisition(
     
     master_ticket = models.MaterialTicket(
         ticket_number=ticket_number,
-        project_code=payload.project_code,
-        project_name=payload.project_name,
+        project_code=payload.project_code.strip(),
+        project_name=payload.project_name.strip(),
         coordinator_id=payload.coordinator_id,
         category=payload.category,
         assigned_site_manager_id=site_mgr_id,
@@ -643,7 +772,6 @@ def raise_material_requisition(
         master_ticket.created_by_name = c_name
     if hasattr(master_ticket, "created_by_role"):
         master_ticket.created_by_role = c_role
-
     db.add(master_ticket)
     
     for idx, row in enumerate(payload.items, start=1):
@@ -673,7 +801,6 @@ def raise_material_requisition(
     db.add(history)
     db.commit()
 
-    # Persist origin fields via SQL if models.py wasn't reloaded yet
     try:
         ticket_table = getattr(models.MaterialTicket, "__tablename__", "material_tickets")
         db.execute(
@@ -704,33 +831,25 @@ def raise_material_requisition(
     
     return {"ticket_number": ticket_number, "status": initial_status, "origin_source": origin_label}
 
-# =========================================================================
-# 🎯 UPDATE #3: DIRECT TICKET CREATION BY PURCHASE ENDPOINT
-# =========================================================================
+
 @app.post("/api/requisitions/purchase-direct", status_code=201)
 def raise_purchase_direct_ticket(
     payload: PurchaseDirectTicketPayload,
     background_tasks: BackgroundTasks,
     db: Session = Depends(get_db)
 ):
-    """
-    Allows Purchase Executive to raise a material/service ticket directly:
-    - Mandatory Project Code, Project Name, and Assigned Project Manager
-    - Explicitly tagged with origin_source = 'Purchase Direct'
-    - Skips Site Coordinator / Site Manager handshake and lands straight in 'Pending Sourcing'
-      (ready immediately for ARC Drawdown or Standard 3-Quote Bidding)
-    """
+    # 🎯 UPDATE #5 HARD-STOP: Block direct Purchase tickets on closed projects
+    assert_project_is_open(db, payload.project_code)
+
     if payload.assigned_project_manager_id in [None, "", "null"]:
         raise HTTPException(status_code=400, detail="Assigned Project Manager is mandatory for Purchase Direct tickets.")
     if not payload.items or len(payload.items) == 0:
         raise HTTPException(status_code=400, detail="At least one line item is required.")
-
     proj_mgr_id = int(payload.assigned_project_manager_id)
     site_mgr_id = int(payload.assigned_site_manager_id) if payload.assigned_site_manager_id not in [None, "", "null"] else None
     ticket_number = f"REQ-2026-{random.randint(100000, 999999)}"
     initial_status = "Pending Sourcing"
     origin_label = "Purchase Direct"
-
     master_ticket = models.MaterialTicket(
         ticket_number=ticket_number,
         project_code=payload.project_code.strip(),
@@ -747,9 +866,7 @@ def raise_purchase_direct_ticket(
         master_ticket.created_by_name = payload.creator_name
     if hasattr(master_ticket, "created_by_role"):
         master_ticket.created_by_role = payload.creator_role or "Purchase Executive"
-
     db.add(master_ticket)
-
     for idx, row in enumerate(payload.items, start=1):
         db.add(models.TicketItem(
             ticket_number=ticket_number,
@@ -761,10 +878,8 @@ def raise_purchase_direct_ticket(
             item_type=row.item_type or "Consumable",
             is_reimbursable=bool(row.is_reimbursable)
         ))
-
     pm_user = db.query(models.User).filter(models.User.id == proj_mgr_id).first()
     pm_name = pm_user.name if pm_user else f"PM #{proj_mgr_id}"
-
     audit_note = (
         f"[Origin: Purchase Direct] Ticket raised directly by {payload.creator_name} ({payload.creator_role or 'Purchase Executive'}) "
         f"under Project {payload.project_code} — {payload.project_name} (Assigned PM: {pm_name}). "
@@ -772,7 +887,6 @@ def raise_purchase_direct_ticket(
     )
     if payload.remarks and payload.remarks.strip():
         audit_note += f" Remarks: {payload.remarks.strip()}"
-
     db.add(models.TicketHistory(
         ticket_number=ticket_number,
         user_name=payload.creator_name,
@@ -781,7 +895,6 @@ def raise_purchase_direct_ticket(
     ))
     db.commit()
 
-    # Persist origin fields via SQL if models.py wasn't reloaded yet
     try:
         ticket_table = getattr(models.MaterialTicket, "__tablename__", "material_tickets")
         db.execute(
@@ -800,7 +913,6 @@ def raise_purchase_direct_ticket(
     except Exception:
         db.rollback()
 
-    # Inform assigned Project Manager for visibility
     if pm_user and pm_user.email:
         background_tasks.add_task(
             send_workflow_email,
@@ -811,7 +923,6 @@ def raise_purchase_direct_ticket(
             project_name=payload.project_name,
             status="Pending Sourcing (Purchase Direct)"
         )
-
     return {
         "ticket_number": ticket_number,
         "status": initial_status,
@@ -820,19 +931,23 @@ def raise_purchase_direct_ticket(
         "message": f"Direct Ticket {ticket_number} created and placed in Sourcing Inbox!"
     }
 
+
 @app.post("/api/requisitions/direct-fast-track", status_code=201)
 def raise_direct_manager_purchase_order(
     payload: DirectPOPayload, 
     background_tasks: BackgroundTasks, 
     db: Session = Depends(get_db)
 ):
+    # 🎯 UPDATE #5 HARD-STOP: Block Fast-Track POs on closed projects
+    assert_project_is_open(db, payload.project_code)
+
     ticket_number = f"REQ-2026-{random.randint(100000, 999999)}"
     po_number = f"PO-2026-{random.randint(100000, 999999)}"
     
     master_ticket = models.MaterialTicket(
         ticket_number=ticket_number,
-        project_code=payload.project_code,
-        project_name=payload.project_name,
+        project_code=payload.project_code.strip(),
+        project_name=payload.project_name.strip(),
         coordinator_id=payload.creator_id,  
         category=payload.category,
         assigned_project_manager_id=payload.creator_id,
@@ -844,7 +959,6 @@ def raise_direct_manager_purchase_order(
         master_ticket.created_by_name = payload.creator_name
     if hasattr(master_ticket, "created_by_role"):
         master_ticket.created_by_role = "Project Manager"
-
     db.add(master_ticket)
     
     for idx, row in enumerate(payload.items, start=1):
@@ -902,7 +1016,6 @@ def raise_direct_manager_purchase_order(
     ))
     
     db.commit()
-
     try:
         ticket_table = getattr(models.MaterialTicket, "__tablename__", "material_tickets")
         db.execute(
@@ -928,7 +1041,7 @@ def raise_direct_manager_purchase_order(
             status="Awaiting Digital Signature"
         )
         
-    return {"ticket_number": ticket_number, "po_number": po_number, "status": "Awaiting Digital Signature"}    
+    return {"ticket_number": ticket_number, "po_number": po_number, "status": "Awaiting Digital Signature"}
 
 # -------------------------------------------------------------------
 # STAGE 2: DUAL-SIGNATURE NEGOTIATION LOOP & VETTING ROUTING
@@ -3468,7 +3581,8 @@ def get_sidebar_counts(user_id: int, role: str, db: Session = Depends(get_db)):
         "pending_employee_claims": 0,
         "coordinator_queries": 0,
         "pending_invoice_generation": 0, 
-        "pending_client_recovery": 0     
+        "pending_client_recovery": 0,
+        "pending_project_closures": 0
     }
     
     if role == "Site Coordinator":
@@ -3516,13 +3630,11 @@ def get_sidebar_counts(user_id: int, role: str, db: Session = Depends(get_db)):
                 "Balance Pending PM Approval"
             ])
         ).count()
-
         pm_exp_pending = 0
         for c in db.query(models.ExpenseClaim).filter(models.ExpenseClaim.status == "Pending PM Approval").all():
             meta = resolve_expense_metadata(db, c)
             if meta["assigned_pm_id"] is None or int(meta["assigned_pm_id"]) == int(user_id):
                 pm_exp_pending += 1
-
         counts["pending_approvals"] = commercial_pending + pm_exp_pending
         counts["po_ledger_alerts"] = db.query(models.MaterialTicket).filter(models.MaterialTicket.status.in_(["Partially Delivered", "Material Discrepancy Raised"])).count()
     
@@ -3543,7 +3655,6 @@ def get_sidebar_counts(user_id: int, role: str, db: Session = Depends(get_db)):
             models.ExpenseClaim.is_billable_to_client == True,
             models.ExpenseClaim.is_recovered == False
         ).all()
-
         if role == "Project Manager":
             pm_projects = {
                 r[0] for r in db.query(models.MaterialTicket.project_code).filter(
@@ -3561,6 +3672,34 @@ def get_sidebar_counts(user_id: int, role: str, db: Session = Depends(get_db)):
         else:
             counts["pending_invoice_generation"] = len(inv_claims)
             counts["pending_client_recovery"] = len(rec_claims)
+
+    # 🎯 UPDATE #5: Pending Project Closure Action Counts per Role
+    try:
+        closure_rows = db.execute(
+            text("SELECT project_code, status, assigned_pm_id FROM project_closures WHERE status != 'Active' AND status != 'PROJECT CLOSED'")
+        ).mappings().all()
+        if role == "Project Manager":
+            pm_projects_upper = {
+                str(r[0]).strip().upper()
+                for r in db.query(models.MaterialTicket.project_code).filter(
+                    models.MaterialTicket.assigned_project_manager_id == user_id
+                ).distinct().all() if r[0]
+            }
+            counts["pending_project_closures"] = sum(
+                1 for cr in closure_rows
+                if cr["status"] == "Closure Requested - Pending PM"
+                and (cr.get("assigned_pm_id") == user_id or str(cr["project_code"]).strip().upper() in pm_projects_upper or cr.get("assigned_pm_id") is None)
+            )
+        elif role in ["Accounts Executive", "Accounts", "Finance Manager"]:
+            counts["pending_project_closures"] = sum(
+                1 for cr in closure_rows if cr["status"] == "PM Cleared - Pending Final Closure"
+            )
+        elif role in ["Director", "Admin"]:
+            counts["pending_project_closures"] = len(closure_rows)
+        elif role in ["Site Coordinator", "Site Manager", "Purchase Executive"]:
+            counts["pending_project_closures"] = len(closure_rows)
+    except Exception:
+        db.rollback()
 
     return counts
 
@@ -4563,6 +4702,9 @@ async def submit_site_expense_claim(
     file: UploadFile = File(...),
     db: Session = Depends(get_db)
 ):
+    # 🎯 UPDATE #5 HARD-STOP: Block new site expense claims on closed projects
+    assert_project_is_open(db, project_code)
+
     claim_number = f"EXP-{get_ist_time().strftime('%Y%m')}-{random.randint(1000, 9999)}"
     
     ext = os.path.splitext(file.filename)[1].lower()
@@ -4583,21 +4725,17 @@ async def submit_site_expense_claim(
     except Exception as e:
         logger.error(f"Cloudinary Upload Failed: {str(e)}")
         raise HTTPException(status_code=500, detail="Failed to upload receipt to cloud storage.")
-
     is_billable = str(is_billable_to_client).lower() == 'true'
     pm_id_int = int(assigned_pm_id) if assigned_pm_id not in [None, "", "null"] else None
     sub_id_int = int(submitted_by_id) if submitted_by_id not in [None, "", "null"] else None
-
     if pm_id_int and not project_manager_name:
         pm_u = db.query(models.User).filter(models.User.id == pm_id_int).first()
         if pm_u:
             project_manager_name = pm_u.name
-
     initial_status = "Pending PM Approval"
-
     new_claim = models.ExpenseClaim(
         claim_number=claim_number,
-        project_code=project_code,
+        project_code=project_code.strip(),
         emp_code=emp_code,
         emp_name=emp_name,
         expense_category=expense_category,
@@ -4606,7 +4744,6 @@ async def submit_site_expense_claim(
         is_billable_to_client=is_billable,
         status=initial_status
     )
-
     optional_fields = {
         "expense_type": expense_type or "Employee",
         "project_name": project_name,
@@ -4621,11 +4758,9 @@ async def submit_site_expense_claim(
     for attr_k, attr_v in optional_fields.items():
         if hasattr(new_claim, attr_k):
             setattr(new_claim, attr_k, attr_v)
-
     db.add(new_claim)
     db.commit()
     db.refresh(new_claim)
-
     try:
         table_name = getattr(models.ExpenseClaim, "__tablename__", "expense_claims")
         db.execute(
@@ -4653,7 +4788,6 @@ async def submit_site_expense_claim(
     except Exception as e:
         db.rollback()
         logger.warning(f"Optional expense column SQL update skipped: {str(e)}")
-
     if pm_id_int:
         pm_user = db.query(models.User).filter(models.User.id == pm_id_int).first()
         if pm_user and pm_user.email:
@@ -4668,6 +4802,7 @@ async def submit_site_expense_claim(
             )
     
     return {"message": "Expense claim submitted to Project Manager for approval.", "claim_number": claim_number}
+
 
 @app.get("/api/expenses/pending-pm/{pm_id}", response_model=List[dict])
 def get_pending_pm_expense_claims(pm_id: int, db: Session = Depends(get_db)):
@@ -4986,6 +5121,574 @@ def mark_client_funds_recovered(claim_id: int, db: Session = Depends(get_db)):
     
     db.commit()
     return {"message": "Funds successfully recovered from client. Loop closed."}
+
+# =====================================================================
+# 🎯 UPDATE #5: PROJECTS 360° PORTFOLIO & 3-STEP CLOSURE ENGINE
+# =====================================================================
+class RequestProjectClosurePayload(BaseModel):
+    user_id: Optional[int] = None
+    user_name: str
+    user_role: str
+    origin_source: Optional[str] = "Site Initiated Closure"
+    handover_date: Optional[str] = ""
+    deposit_recovery_notes: Optional[str] = ""
+    remarks: str
+
+
+class PMClosureDecisionPayload(BaseModel):
+    user_id: Optional[int] = None
+    user_name: str
+    user_role: Optional[str] = "Project Manager"
+    action: str  # "APPROVE" or "REJECT"
+    remarks: Optional[str] = ""
+
+
+class FinalizeProjectClosurePayload(BaseModel):
+    user_id: Optional[int] = None
+    user_name: str
+    user_role: str
+    remarks: Optional[str] = ""
+
+
+@app.get("/api/projects/portfolio-summary", response_model=List[dict])
+def get_projects_portfolio_summary(
+    user_id: Optional[int] = None,
+    user_role: Optional[str] = None,
+    db: Session = Depends(get_db)
+):
+    """
+    Computes 360° financial & operational KPIs per project for ProjectDirectoryDesk.jsx:
+    Total Spend, Disbursed, Pending Balance, Reimbursable Split, Security Deposits Held,
+    Active Monthly Rent, Open Pre-Closure Audit Counts, and full PO / Claim / Lease drill-downs.
+    """
+    closure_map = get_project_closure_map(db)
+    users_by_id = {u.id: u.name for u in db.query(models.User).all()}
+
+    all_tickets = db.query(models.MaterialTicket).order_by(models.MaterialTicket.id.desc()).all()
+    all_pos = {po.ticket_number: po for po in db.query(models.PurchaseOrder).all()}
+
+    selected_quotes_by_ticket = {}
+    for q in db.query(models.Quotation).filter(models.Quotation.is_selected == True).all():
+        selected_quotes_by_ticket.setdefault(q.ticket_number, []).append(q)
+
+    items_by_ticket = {}
+    for it in db.query(models.TicketItem).all():
+        items_by_ticket.setdefault(it.ticket_number, []).append(it)
+
+    projects = {}
+
+    def ensure_project_bucket(p_code_raw: str, p_name_raw: str = "", pm_id_val: Optional[int] = None):
+        norm = (p_code_raw or "UNKNOWN").strip().upper()
+        if norm not in projects:
+            c_row = closure_map.get(norm, {})
+            pm_name = users_by_id.get(pm_id_val, "") if pm_id_val else ""
+            projects[norm] = {
+                "project_code": (p_code_raw or "UNKNOWN").strip(),
+                "project_name": (p_name_raw or c_row.get("project_name") or p_code_raw or "Unclassified Site").strip(),
+                "pm_id": pm_id_val or c_row.get("assigned_pm_id"),
+                "pm_name": pm_name,
+                "closure_status": c_row.get("status") or "Active",
+                "po_spend": 0.0,
+                "claims_spend": 0.0,
+                "total_spend": 0.0,
+                "total_disbursed": 0.0,
+                "pending_po_balance": 0.0,
+                "pending_claims_balance": 0.0,
+                "pending_balance": 0.0,
+                "reimbursable_spend": 0.0,
+                "company_cost_spend": 0.0,
+                "unrecovered_client_amount": 0.0,
+                "security_deposits_held": 0.0,
+                "active_monthly_rent": 0.0,
+                "active_leases_count": 0,
+                "open_tickets_count": 0,
+                "pending_claims_count": 0,
+                "po_count": 0,
+                "claims_count": 0,
+                "stakeholder_ids": set(),
+                "purchase_orders": [],
+                "expense_claims": [],
+                "leases": [],
+                "closure_meta": {
+                    "origin_source": c_row.get("origin_source") or "",
+                    "requested_by_name": c_row.get("requested_by_name") or "",
+                    "requested_by_role": c_row.get("requested_by_role") or "",
+                    "handover_date": c_row.get("handover_date") or "",
+                    "deposit_recovery_notes": c_row.get("deposit_recovery_notes") or "",
+                    "request_remarks": c_row.get("request_remarks") or "",
+                    "requested_at": c_row["requested_at"].strftime("%d-%b-%Y %I:%M %p") if c_row.get("requested_at") and hasattr(c_row["requested_at"], "strftime") else str(c_row.get("requested_at") or "")[:16],
+                    "pm_approved_by": c_row.get("pm_approved_by") or "",
+                    "pm_remarks": c_row.get("pm_remarks") or "",
+                    "pm_approved_at": c_row["pm_approved_at"].strftime("%d-%b-%Y %I:%M %p") if c_row.get("pm_approved_at") and hasattr(c_row["pm_approved_at"], "strftime") else str(c_row.get("pm_approved_at") or "")[:16],
+                    "finalized_by": c_row.get("finalized_by") or "",
+                    "final_remarks": c_row.get("final_remarks") or "",
+                    "finalized_at": c_row["finalized_at"].strftime("%d-%b-%Y %I:%M %p") if c_row.get("finalized_at") and hasattr(c_row["finalized_at"], "strftime") else str(c_row.get("finalized_at") or "")[:16],
+                }
+            }
+        else:
+            if p_name_raw and projects[norm]["project_name"] in ["Unclassified Site", projects[norm]["project_code"]]:
+                projects[norm]["project_name"] = p_name_raw.strip()
+            if pm_id_val and not projects[norm]["pm_id"]:
+                projects[norm]["pm_id"] = pm_id_val
+                projects[norm]["pm_name"] = users_by_id.get(pm_id_val, "")
+        return projects[norm]
+
+    inactive_lease_statuses = {
+        "Pending Sourcing", "Pending PM Vetting", "Vetting Active", "Awaiting Coordinator Sign-Off",
+        "Pending Project Manager", "Pending Director", "Rejected", "Contract Terminated & Closed", "Closed / Completed"
+    }
+    pre_po_statuses = {
+        "Vetting Active", "Awaiting Coordinator Sign-Off", "Approved by Coordinator",
+        "Pending PM Vetting", "Pending Sourcing", "Pending Project Manager",
+        "Pending Director", "Query Raised", "Awaiting Digital Signature"
+    }
+
+    for t in all_tickets:
+        if t.status == "Rejected":
+            continue
+        bucket = ensure_project_bucket(t.project_code, t.project_name, t.assigned_project_manager_id)
+        for uid in (t.coordinator_id, t.assigned_site_manager_id, t.assigned_project_manager_id):
+            if uid:
+                bucket["stakeholder_ids"].add(uid)
+
+        po = all_pos.get(t.ticket_number)
+        w_quotes = selected_quotes_by_ticket.get(t.ticket_number, [])
+        t_items = {it.item_index: it for it in items_by_ticket.get(t.ticket_number, [])}
+
+        if not po and t.status in pre_po_statuses:
+            bucket["open_tickets_count"] += 1
+
+        if po or w_quotes:
+            grand_total = float(sum(float(q.net_amount_payable or q.total_amount or 0) for q in w_quotes))
+            disbursed = float(getattr(po, "disbursed_amount", 0) or 0) if po else 0.0
+            pending_po = 0.0 if t.status == "Contract Terminated & Closed" and disbursed >= grand_total else max(0.0, grand_total - disbursed)
+
+            bucket["po_spend"] += grand_total
+            bucket["total_disbursed"] += disbursed
+            bucket["pending_po_balance"] += pending_po
+            if po:
+                bucket["po_count"] += 1
+
+            for q in w_quotes:
+                q_amt = float(q.net_amount_payable or q.total_amount or 0)
+                linked_item = t_items.get(q.item_index)
+                if linked_item and getattr(linked_item, "is_reimbursable", False):
+                    bucket["reimbursable_spend"] += q_amt
+                else:
+                    bucket["company_cost_spend"] += q_amt
+
+            primary_q = w_quotes[0] if w_quotes else None
+            v_name = primary_q.vendor_name if primary_q else "Pending Vendor"
+
+            if po:
+                bucket["purchase_orders"].append({
+                    "po_number": po.po_number,
+                    "ticket_number": t.ticket_number,
+                    "category": t.category or "GOODS",
+                    "vendor_name": v_name,
+                    "grand_total": round(grand_total, 2),
+                    "disbursed_amount": round(disbursed, 2),
+                    "pending_amount": round(pending_po, 2),
+                    "status": t.status
+                })
+
+            is_lease = (primary_q and getattr(primary_q, "is_recurring", False)) or (t.category in ["VEHICLE", "ACCOMMODATION", "SUBSCRIPTION"])
+            if is_lease and primary_q:
+                m_rate = float(primary_q.monthly_rate or primary_q.unit_price or 0)
+                sec_dep = float(getattr(primary_q, "security_deposit_amount", 0) or 0)
+                is_active_lease = (t.status not in inactive_lease_statuses) and (bucket["closure_status"] != "PROJECT CLOSED")
+                if is_active_lease:
+                    bucket["active_leases_count"] += 1
+                    bucket["active_monthly_rent"] += m_rate
+                    bucket["security_deposits_held"] += sec_dep
+                bucket["leases"].append({
+                    "po_number": po.po_number if po else "",
+                    "ticket_number": t.ticket_number,
+                    "category": t.category,
+                    "vendor_name": v_name,
+                    "monthly_rate": round(m_rate, 2),
+                    "security_deposit": round(sec_dep, 2),
+                    "billing_trigger_date": int(getattr(primary_q, "billing_trigger_date", 5) or 5),
+                    "status": t.status
+                })
+
+    all_claims = db.query(models.ExpenseClaim).order_by(models.ExpenseClaim.id.desc()).all()
+    for c in all_claims:
+        if c.status == "Rejected by PM":
+            continue
+        meta = resolve_expense_metadata(db, c)
+        bucket = ensure_project_bucket(c.project_code, meta["project_name"], meta["assigned_pm_id"])
+        if meta.get("assigned_pm_id"):
+            bucket["stakeholder_ids"].add(int(meta["assigned_pm_id"]))
+        if not bucket["pm_name"] and meta.get("project_manager_name"):
+            bucket["pm_name"] = meta["project_manager_name"]
+
+        amt = float(c.total_amount or 0.0)
+        bucket["claims_count"] += 1
+        bucket["claims_spend"] += amt
+
+        is_paid_claim = c.status in ["Paid to Employee", "Invoiced to Client", "Recovered"]
+        if is_paid_claim:
+            bucket["total_disbursed"] += amt
+        else:
+            bucket["pending_claims_balance"] += amt
+            bucket["pending_claims_count"] += 1
+
+        if c.is_billable_to_client:
+            bucket["reimbursable_spend"] += amt
+            if not getattr(c, "is_recovered", False):
+                bucket["unrecovered_client_amount"] += amt
+        else:
+            bucket["company_cost_spend"] += amt
+
+        payee = meta["vendor_name"] if meta["expense_type"] == "Vendor" and meta["vendor_name"] else c.emp_name
+        bucket["expense_claims"].append({
+            "claim_number": c.claim_number,
+            "expense_type": meta["expense_type"],
+            "payee_name": payee,
+            "expense_category": c.expense_category,
+            "is_billable_to_client": bool(c.is_billable_to_client),
+            "total_amount": round(amt, 2),
+            "status": c.status,
+            "receipt_url": c.receipt_url or ""
+        })
+
+    # Also include any project row in project_closures even if zero tickets
+    for norm_code, c_row in closure_map.items():
+        if norm_code not in projects:
+            ensure_project_bucket(c_row["project_code"], c_row.get("project_name") or "", c_row.get("assigned_pm_id"))
+
+    result = []
+    for norm, b in projects.items():
+        # Role-based scoping for Site Coordinator / Site Manager / Project Manager
+        if user_role in ["Site Coordinator", "Site Manager"] and user_id:
+            if int(user_id) not in b["stakeholder_ids"]:
+                continue
+        elif user_role == "Project Manager" and user_id:
+            if b["pm_id"] and int(b["pm_id"]) != int(user_id) and int(user_id) not in b["stakeholder_ids"]:
+                continue
+
+        b["total_spend"] = round(b["po_spend"] + b["claims_spend"], 2)
+        b["total_disbursed"] = round(b["total_disbursed"], 2)
+        b["pending_po_balance"] = round(b["pending_po_balance"], 2)
+        b["pending_claims_balance"] = round(b["pending_claims_balance"], 2)
+        b["pending_balance"] = round(b["pending_po_balance"] + b["pending_claims_balance"], 2)
+        b["reimbursable_spend"] = round(b["reimbursable_spend"], 2)
+        b["company_cost_spend"] = round(b["company_cost_spend"], 2)
+        b["reimbursable_pct"] = round((b["reimbursable_spend"] / b["total_spend"]) * 100, 1) if b["total_spend"] > 0 else 0.0
+        b.pop("stakeholder_ids", None)
+        result.append(b)
+
+    # Sort: In-Closure items first so action items stand out, then Active by spend, then Closed
+    status_priority = {
+        "Closure Requested - Pending PM": 0,
+        "PM Cleared - Pending Final Closure": 1,
+        "Active": 2,
+        "PROJECT CLOSED": 3
+    }
+    result.sort(key=lambda x: (status_priority.get(x["closure_status"], 2), -x["total_spend"]))
+    return result
+
+
+@app.post("/api/projects/{project_code}/request-closure")
+def request_project_closure_step1(
+    project_code: str,
+    payload: RequestProjectClosurePayload,
+    background_tasks: BackgroundTasks,
+    db: Session = Depends(get_db)
+):
+    """Step 1: Site Coordinator, Site Manager, or Purchase Executive initiates project closure."""
+    clean_code = project_code.strip()
+    norm_code = clean_code.upper()
+    closure_map = get_project_closure_map(db)
+    existing = closure_map.get(norm_code)
+
+    if existing and existing.get("status") == "PROJECT CLOSED":
+        raise HTTPException(status_code=400, detail=f"Project {clean_code} is already permanently closed.")
+
+    ref_ticket = db.query(models.MaterialTicket).filter(
+        models.MaterialTicket.project_code.ilike(clean_code)
+    ).order_by(models.MaterialTicket.id.desc()).first()
+
+    p_name = ref_ticket.project_name if ref_ticket else (existing.get("project_name") if existing else clean_code)
+    pm_id = ref_ticket.assigned_project_manager_id if ref_ticket else (existing.get("assigned_pm_id") if existing else None)
+
+    if not pm_id:
+        ref_claim = db.query(models.ExpenseClaim).filter(
+            models.ExpenseClaim.project_code.ilike(clean_code)
+        ).order_by(models.ExpenseClaim.id.desc()).first()
+        if ref_claim:
+            c_meta = resolve_expense_metadata(db, ref_claim)
+            pm_id = c_meta.get("assigned_pm_id")
+            p_name = p_name or c_meta.get("project_name") or clean_code
+
+    now_ist = get_ist_time()
+    new_status = "Closure Requested - Pending PM"
+    origin_src = payload.origin_source or ("Purchase Direct Closure" if payload.user_role == "Purchase Executive" else "Site Initiated Closure")
+
+    if existing:
+        db.execute(
+            text("""
+                UPDATE project_closures
+                SET status = :st, origin_source = :orig, requested_by_id = :ruid,
+                    requested_by_name = :rname, requested_by_role = :rrole,
+                    handover_date = :hdate, deposit_recovery_notes = :dep,
+                    request_remarks = :rem, requested_at = :rat,
+                    assigned_pm_id = COALESCE(:pmid, assigned_pm_id),
+                    updated_at = :uat
+                WHERE UPPER(TRIM(project_code)) = :pcode
+            """),
+            {
+                "st": new_status, "orig": origin_src, "ruid": payload.user_id,
+                "rname": payload.user_name, "rrole": payload.user_role,
+                "hdate": payload.handover_date, "dep": payload.deposit_recovery_notes,
+                "rem": payload.remarks, "rat": now_ist, "pmid": pm_id,
+                "uat": now_ist, "pcode": norm_code
+            }
+        )
+    else:
+        db.execute(
+            text("""
+                INSERT INTO project_closures (
+                    project_code, project_name, status, origin_source,
+                    requested_by_id, requested_by_name, requested_by_role,
+                    handover_date, deposit_recovery_notes, request_remarks,
+                    requested_at, assigned_pm_id, updated_at
+                ) VALUES (
+                    :pcode, :pname, :st, :orig,
+                    :ruid, :rname, :rrole,
+                    :hdate, :dep, :rem,
+                    :rat, :pmid, :uat
+                )
+            """),
+            {
+                "pcode": clean_code, "pname": p_name, "st": new_status, "orig": origin_src,
+                "ruid": payload.user_id, "rname": payload.user_name, "rrole": payload.user_role,
+                "hdate": payload.handover_date, "dep": payload.deposit_recovery_notes,
+                "rem": payload.remarks, "rat": now_ist, "pmid": pm_id, "uat": now_ist
+            }
+        )
+    db.commit()
+
+    # Notify Assigned PM (or all PMs if unassigned)
+    notify_ids = [pm_id] if pm_id else [
+        u.id for u in db.query(models.User).filter(models.User.role == "Project Manager", models.User.is_active == True).all()
+    ]
+    dispatch_closure_notifications(
+        db=db,
+        background_tasks=background_tasks,
+        recipient_user_ids=notify_ids,
+        notif_type="action",
+        title=f"Project Closure Requested: {clean_code}",
+        bell_message=f"Project Closure requested for {clean_code} by {payload.user_name} ({payload.user_role}). Review & approve handover.",
+        email_subject=f"{payload.user_name} ({payload.user_role}) has requested Project Closure for {clean_code} ({p_name}). Please review open POs/claims and approve Step 2 handover.",
+        project_code=clean_code,
+        project_name=p_name,
+        status_label=new_status
+    )
+
+    return {"project_code": clean_code, "status": new_status, "message": "Closure request routed to Project Manager."}
+
+
+@app.put("/api/projects/{project_code}/pm-approve-closure")
+def pm_approve_project_closure_step2(
+    project_code: str,
+    payload: PMClosureDecisionPayload,
+    background_tasks: BackgroundTasks,
+    db: Session = Depends(get_db)
+):
+    """Step 2: Project Manager verifies site handover & forwards to Accounts / Director for final lock (or returns to Active)."""
+    clean_code = project_code.strip()
+    norm_code = clean_code.upper()
+    existing = get_project_closure_map(db).get(norm_code)
+    if not existing:
+        raise HTTPException(status_code=404, detail="Closure request record not found for this project.")
+    if existing.get("status") == "PROJECT CLOSED":
+        raise HTTPException(status_code=400, detail="Project is already permanently closed.")
+
+    now_ist = get_ist_time()
+    p_name = existing.get("project_name") or clean_code
+
+    if payload.action.upper() == "REJECT":
+        new_status = "Active"
+        db.execute(
+            text("""
+                UPDATE project_closures
+                SET status = 'Active', pm_approved_by = :pmby, pm_remarks = :pmrem,
+                    pm_approved_at = :pmat, updated_at = :uat
+                WHERE UPPER(TRIM(project_code)) = :pcode
+            """),
+            {"pmby": payload.user_name, "pmrem": payload.remarks, "pmat": now_ist, "uat": now_ist, "pcode": norm_code}
+        )
+        db.commit()
+
+        if existing.get("requested_by_id"):
+            dispatch_closure_notifications(
+                db=db,
+                background_tasks=background_tasks,
+                recipient_user_ids=[existing["requested_by_id"]],
+                notif_type="alert",
+                title=f"Closure Placed on Hold: {clean_code}",
+                bell_message=f"PM {payload.user_name} returned Project Closure for {clean_code} to Active. Note: {payload.remarks}",
+                email_subject=f"Project Manager {payload.user_name} placed the closure of {clean_code} on hold. Reason: {payload.remarks}",
+                project_code=clean_code,
+                project_name=p_name,
+                status_label="Returned to Active"
+            )
+        return {"project_code": clean_code, "status": new_status, "message": "Closure returned to Active state."}
+
+    # APPROVE -> Move to Step 3 (Accounts / Director Final Seal)
+    new_status = "PM Cleared - Pending Final Closure"
+    db.execute(
+        text("""
+            UPDATE project_closures
+            SET status = :st, pm_approved_by = :pmby, pm_remarks = :pmrem,
+                pm_approved_at = :pmat, updated_at = :uat
+            WHERE UPPER(TRIM(project_code)) = :pcode
+        """),
+        {"st": new_status, "pmby": payload.user_name, "pmrem": payload.remarks, "pmat": now_ist, "uat": now_ist, "pcode": norm_code}
+    )
+    db.commit()
+
+    fin_and_directors = db.query(models.User).filter(
+        models.User.role.in_(["Accounts", "Accounts Executive", "Finance Manager", "Director"]),
+        models.User.is_active == True
+    ).all()
+    dispatch_closure_notifications(
+        db=db,
+        background_tasks=background_tasks,
+        recipient_user_ids=[u.id for u in fin_and_directors],
+        notif_type="critical",
+        title=f"Final Project Lock Pending: {clean_code}",
+        bell_message=f"PM {payload.user_name} cleared {clean_code} for closure. Execute Step 3 Final Lock & Lease Termination.",
+        email_subject=f"Project Manager {payload.user_name} has approved Step 2 handover for {clean_code} ({p_name}). Ready for final financial lock in Projects & Closure.",
+        project_code=clean_code,
+        project_name=p_name,
+        status_label=new_status
+    )
+
+    return {"project_code": clean_code, "status": new_status, "message": "Step 2 approved and forwarded for final lock."}
+
+
+@app.put("/api/projects/{project_code}/finalize-closure")
+def finalize_and_hard_lock_project_step3(
+    project_code: str,
+    payload: FinalizeProjectClosurePayload,
+    background_tasks: BackgroundTasks,
+    db: Session = Depends(get_db)
+):
+    """
+    Step 3: Accounts / Director executes Final Financial Seal & Hard Lock:
+    1. Marks project_closures.status = 'PROJECT CLOSED'
+    2. Automatically terminates all active recurring leases (VEHICLE, ACCOMMODATION, SUBSCRIPTION) on this project
+    3. Notifies all project stakeholders + Purchase + PM in plain English
+    """
+    clean_code = project_code.strip()
+    norm_code = clean_code.upper()
+    existing = get_project_closure_map(db).get(norm_code)
+    if not existing:
+        raise HTTPException(status_code=404, detail="Closure workflow record not found.")
+    if existing.get("status") == "PROJECT CLOSED":
+        raise HTTPException(status_code=400, detail="Project is already permanently closed.")
+
+    now_ist = get_ist_time()
+    p_name = existing.get("project_name") or clean_code
+
+    # 1. Auto-terminate all active recurring contracts/leases on this project_code
+    project_tickets = db.query(models.MaterialTicket).filter(
+        models.MaterialTicket.project_code.ilike(clean_code)
+    ).all()
+
+    terminated_count = 0
+    stakeholder_ids = []
+    if existing.get("requested_by_id"):
+        stakeholder_ids.append(existing["requested_by_id"])
+    if existing.get("assigned_pm_id"):
+        stakeholder_ids.append(existing["assigned_pm_id"])
+
+    inactive_statuses = {"Contract Terminated & Closed", "Closed / Completed", "Rejected"}
+
+    for t in project_tickets:
+        stakeholder_ids.extend([t.coordinator_id, t.assigned_site_manager_id, t.assigned_project_manager_id])
+        w_quotes = db.query(models.Quotation).filter(
+            models.Quotation.ticket_number == t.ticket_number,
+            models.Quotation.is_selected == True
+        ).all()
+        primary_q = w_quotes[0] if w_quotes else None
+        is_recurring_lease = (primary_q and getattr(primary_q, "is_recurring", False)) or (t.category in ["VEHICLE", "ACCOMMODATION", "SUBSCRIPTION"])
+
+        if is_recurring_lease and t.status not in inactive_statuses:
+            prev_status = t.status
+            t.status = "Contract Terminated & Closed"
+            terminated_count += 1
+            db.add(models.TicketHistory(
+                ticket_number=t.ticket_number,
+                user_name=payload.user_name,
+                action_taken="Auto-Terminated on Project Closure",
+                remarks=(
+                    f"Recurring {t.category} lease automatically terminated from '{prev_status}' upon official "
+                    f"Step 3 Project Closure of {clean_code} by {payload.user_name} ({payload.user_role}). "
+                    f"Future monthly rent alerts stopped."
+                )
+            ))
+
+    # 2. Seal project_closures record as 'PROJECT CLOSED'
+    db.execute(
+        text("""
+            UPDATE project_closures
+            SET status = 'PROJECT CLOSED',
+                finalized_by = :fby,
+                finalized_role = :frole,
+                final_remarks = :frem,
+                finalized_at = :fat,
+                terminated_leases_count = :tcnt,
+                updated_at = :uat
+            WHERE UPPER(TRIM(project_code)) = :pcode
+        """),
+        {
+            "fby": payload.user_name,
+            "frole": payload.user_role,
+            "frem": payload.remarks,
+            "fat": now_ist,
+            "tcnt": terminated_count,
+            "uat": now_ist,
+            "pcode": norm_code
+        }
+    )
+    db.commit()
+
+    # 3. Notify Purchase Executives + PM + Site Manager + Site Coordinator
+    purchase_users = db.query(models.User).filter(
+        models.User.role == "Purchase Executive",
+        models.User.is_active == True
+    ).all()
+    stakeholder_ids.extend([pe.id for pe in purchase_users])
+
+    dispatch_closure_notifications(
+        db=db,
+        background_tasks=background_tasks,
+        recipient_user_ids=stakeholder_ids,
+        notif_type="info",
+        title=f"Project Officially Closed: {clean_code}",
+        bell_message=(
+            f"Project {clean_code} is now OFFICIALLY CLOSED & LOCKED by {payload.user_name}. "
+            f"{terminated_count} active lease(s) stopped; new requests disabled."
+        ),
+        email_subject=(
+            f"Project {clean_code} ({p_name}) has been officially closed and locked by {payload.user_name} ({payload.user_role}). "
+            f"{terminated_count} recurring lease(s) were automatically terminated and new requests/claims are now disabled."
+        ),
+        project_code=clean_code,
+        project_name=p_name,
+        status_label="PROJECT CLOSED & LOCKED"
+    )
+
+    return {
+        "project_code": clean_code,
+        "status": "PROJECT CLOSED",
+        "terminated_leases_count": terminated_count,
+        "message": f"Project {clean_code} is now permanently CLOSED & LOCKED ({terminated_count} active recurring lease(s) terminated)."
+    }
 
 # =====================================================================
 # 🕒 APSCHEDULER: AUTOMATED LEASE & 5-DAY MILESTONE NOTIFICATIONS

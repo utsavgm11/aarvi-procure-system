@@ -4,18 +4,19 @@ import axios from 'axios';
 import { 
   Plus, Trash2, Send, Clock, FileSpreadsheet, CheckCircle2, 
   MessageSquare, Check, AlertTriangle, FileText, CheckCircle, 
-  Truck, UploadCloud, X, AlertOctagon, ShieldAlert, FileOutput, Building2, User
+  Truck, UploadCloud, X, AlertOctagon, ShieldAlert, FileOutput, Building2, User, Lock
 } from 'lucide-react';
 import { Card, Input, Button, StatusBadge } from './ui/SharedUI'; 
 
 const API_BASE_URL = "https://aarvi-procure-system.onrender.com/api";
 
-export default function SiteCoordinatorDashboard() {
+export default function SiteCoordinatorDashboard({ currentUser }) {
   const storedSession = localStorage.getItem('aarvi_session') || sessionStorage.getItem('aarvi_session');
-  const activeUser = storedSession ? JSON.parse(storedSession) : {};
+  const activeUser = currentUser || (storedSession ? JSON.parse(storedSession) : {});
   const currentUserId = activeUser.id;
   const currentUserName = activeUser.name;
   const currentUserRole = activeUser.role;
+
   const [activeTab, setActiveTab] = useState('new_request'); 
   
   // New Request Form States
@@ -26,11 +27,12 @@ export default function SiteCoordinatorDashboard() {
   const [projectManagers, setProjectManagers] = useState([]);
   const [dynamicMaterialTypes, setDynamicMaterialTypes] = useState(['Consumable', 'Asset']);
   const [registeredProjects, setRegisteredProjects] = useState([]);
+  const [closedProjectCodes, setClosedProjectCodes] = useState([]);
   const [siteManagerId, setSiteManagerId] = useState('');
   const [projectManagerId, setProjectManagerId] = useState('');
   const [items, setItems] = useState([{ product_description: '', make_brand: '', quantity: 1, purpose: '', item_type: 'Consumable' }]);
   
-  // 🎯 UPDATED: Employee & Vendor Site Expense Claim States (Routed via PM)
+  // 🎯 Employee & Vendor Site Expense Claim States (Routed via PM)
   const [expenseType, setExpenseType] = useState('Employee'); // 'Employee' or 'Vendor'
   const [expenseProjectCode, setExpenseProjectCode] = useState('');
   const [expenseProjectName, setExpenseProjectName] = useState('');
@@ -66,28 +68,38 @@ export default function SiteCoordinatorDashboard() {
   const [extraKmRate, setExtraKmRate] = useState('');
   const [extraFuelCharges, setExtraFuelCharges] = useState('');
 
-  useEffect(() => {
-    const fetchInitialData = async () => {
-      try {
-        const smRes = await axios.get(`${API_BASE_URL}/users/by-role?role=Site Manager`);
-        setSiteManagers(smRes.data);
-        
-        const pmRes = await axios.get(`${API_BASE_URL}/users/by-role?role=Project Manager`);
-        setProjectManagers(pmRes.data);
-        
-        const matRes = await axios.get(`${API_BASE_URL}/system/material-types`);
-        if (matRes.data && matRes.data.length > 0) {
-            setDynamicMaterialTypes(matRes.data);
-        }
-        // 🎯 FIX: Fetch Registered Projects for Dropdown Validation
-        const projRes = await axios.get(`${API_BASE_URL}/projects`);
-        if (projRes.data && projRes.data.length > 0) {
-            setRegisteredProjects(projRes.data);
-        }
-      } catch (err) { console.error("Failed to load initial data", err); }
-    };
-    fetchInitialData();
+  const fetchInitialData = useCallback(async () => {
+    try {
+      const [smRes, pmRes, matRes, projRes] = await Promise.all([
+        axios.get(`${API_BASE_URL}/users/by-role?role=Site Manager`),
+        axios.get(`${API_BASE_URL}/users/by-role?role=Project Manager`),
+        axios.get(`${API_BASE_URL}/system/material-types`),
+        axios.get(`${API_BASE_URL}/projects`, { params: { include_closed: true } })
+      ]);
+
+      setSiteManagers(smRes.data || []);
+      setProjectManagers(pmRes.data || []);
+
+      if (matRes.data && matRes.data.length > 0) {
+        setDynamicMaterialTypes(matRes.data);
+      }
+
+      if (Array.isArray(projRes.data)) {
+        const activeOnly = projRes.data.filter(p => !p.is_closed && p.closure_status !== 'PROJECT CLOSED');
+        const closedCodes = projRes.data
+          .filter(p => p.is_closed || p.closure_status === 'PROJECT CLOSED')
+          .map(p => (p.project_code || '').trim().toUpperCase());
+        setRegisteredProjects(activeOnly);
+        setClosedProjectCodes(closedCodes);
+      }
+    } catch (err) {
+      console.error("Failed to load initial data", err);
+    }
   }, []);
+
+  useEffect(() => {
+    fetchInitialData();
+  }, [fetchInitialData]);
 
   const fetchProposals = useCallback(async () => {
     if (!currentUserId) return;
@@ -120,6 +132,11 @@ export default function SiteCoordinatorDashboard() {
     if (activeTab === 'history') setTimeout(() => { if (isMounted) fetchPipelineHistory(); }, 0);
     return () => { isMounted = false; };
   }, [activeTab, fetchPipelineHistory]); 
+
+  const isCodeClosed = (codeStr) => {
+    if (!codeStr) return false;
+    return closedProjectCodes.includes(codeStr.trim().toUpperCase());
+  };
 
   const openProposal = async (ticket) => {
     setSelectedProposal(ticket);
@@ -181,12 +198,19 @@ export default function SiteCoordinatorDashboard() {
     e.preventDefault();
     if (!projectManagerId) return setAlert({ type: 'error', message: 'You must assign a Project Manager.' });
     if (!projectCode || !projectName) return setAlert({ type: 'error', message: 'Valid Project Code and Name are required.' });
+
+    if (isCodeClosed(projectCode)) {
+      return setAlert({
+        type: 'error',
+        message: `Project ${projectCode.trim().toUpperCase()} is officially CLOSED & LOCKED. New material or lease requests are permanently disabled.`
+      });
+    }
     
     setLoading(true); setAlert(null);
     try {
       const response = await axios.post(`${API_BASE_URL}/requisitions`, {
-        project_code: projectCode, 
-        project_name: projectName, 
+        project_code: projectCode.trim(), 
+        project_name: projectName.trim(), 
         coordinator_id: currentUserId,
         category: category,
         assigned_site_manager_id: siteManagerId ? siteManagerId : null,
@@ -196,42 +220,48 @@ export default function SiteCoordinatorDashboard() {
       setAlert({ type: 'success', message: `Ticket ${response.data.ticket_number} launched into routing matrix.` });
       setProjectCode(''); setProjectName(''); setCategory('GOODS'); setSiteManagerId(''); setProjectManagerId('');
       setItems([{ product_description: '', make_brand: '', quantity: 1, purpose: '', item_type: 'Consumable' }]);
-    } catch (error) { setAlert({ type: 'error', message: 'Failed to submit requisition.' }); } 
-    finally { setLoading(false); }
+      fetchInitialData();
+    } catch (error) {
+      setAlert({ type: 'error', message: error.response?.data?.detail || 'Failed to submit requisition.' });
+    } finally {
+      setLoading(false);
+    }
   };
 
-  // 🎯 UPDATED: SUBMIT EMPLOYEE OR VENDOR SITE EXPENSE CLAIM (ROUTED TO PROJECT MANAGER FIRST)
+  // 🎯 SUBMIT EMPLOYEE OR VENDOR SITE EXPENSE CLAIM (ROUTED TO PROJECT MANAGER FIRST)
   const handleExpenseSubmit = async (e) => {
     e.preventDefault();
-
     if (!expenseProjectCode || !expenseProjectName || !expensePmId || !claimAmount || !claimFile) {
       return setAlert({ type: 'error', message: 'Project Code, Project Name, Project Manager, Amount, and Receipt File are required.' });
+    }
+
+    if (isCodeClosed(expenseProjectCode)) {
+      return setAlert({
+        type: 'error',
+        message: `Project ${expenseProjectCode.trim().toUpperCase()} is officially CLOSED & LOCKED. New expense claims are permanently disabled.`
+      });
     }
 
     if (expenseType === 'Employee' && (!claimEmpCode || !claimEmpName)) {
       return setAlert({ type: 'error', message: 'Employee Code and Employee Name are required for Employee Expenses.' });
     }
-
     if (expenseType === 'Vendor' && (!vendorName || !vendorInvoiceNo)) {
       return setAlert({ type: 'error', message: 'Vendor Name and Vendor Bill/Invoice Number are required for Vendor Expenses.' });
     }
-
     setLoading(true);
     setAlert(null);
     
     const selectedPmObj = projectManagers.find(pm => String(pm.id) === String(expensePmId));
     const formData = new FormData();
-
     formData.append('expense_type', expenseType);
-    formData.append('project_code', expenseProjectCode);
-    formData.append('project_name', expenseProjectName);
+    formData.append('project_code', expenseProjectCode.trim());
+    formData.append('project_name', expenseProjectName.trim());
     formData.append('assigned_pm_id', expensePmId);
     formData.append('project_manager_name', selectedPmObj ? selectedPmObj.name : '');
     formData.append('submitted_by_id', currentUserId || '');
     formData.append('submitted_by_name', currentUserName || 'Site Coordinator');
 
     if (expenseType === 'Vendor') {
-      // Populate both dedicated vendor fields and backward-compatible emp_code/emp_name fallbacks
       formData.append('vendor_name', vendorName);
       formData.append('vendor_invoice_no', vendorInvoiceNo);
       formData.append('emp_code', `VND-${vendorInvoiceNo}`);
@@ -242,7 +272,6 @@ export default function SiteCoordinatorDashboard() {
       formData.append('vendor_name', '');
       formData.append('vendor_invoice_no', '');
     }
-
     formData.append('expense_category', claimCategory);
     formData.append('total_amount', parseFloat(claimAmount));
     formData.append('remarks', claimRemarks || '');
@@ -259,7 +288,6 @@ export default function SiteCoordinatorDashboard() {
         message: `${expenseType} Expense ${response.data.claim_number} submitted for Project Manager approval!` 
       });
       
-      // Reset form
       setExpenseProjectCode('');
       setExpenseProjectName('');
       setExpensePmId('');
@@ -273,10 +301,9 @@ export default function SiteCoordinatorDashboard() {
       setClaimIsBillable(false);
       setClaimFile(null);
       
-      // Reset file input visually
       const fileInputEl = document.getElementById('expenseFileInput');
       if (fileInputEl) fileInputEl.value = '';
-      
+      fetchInitialData();
     } catch (error) {
       setAlert({ type: 'error', message: error.response?.data?.detail || 'Failed to submit expense claim.' });
     } finally {
@@ -338,8 +365,9 @@ export default function SiteCoordinatorDashboard() {
       'Pending Sourcing': 2,
       'Pending Purchase Approval': 3, 'Pending Project Manager': 3, 'Pending Director': 3, 'Query Raised': 3,
       'Awaiting Digital Signature': 4, 'Approved': 4, 'PI Pending PM Approval': 4, 'PI Approved - Sent to Accounts': 4, 
+      'Balance Pending PM Approval': 4, 'Balance Approved - Sent to Accounts': 4,
       'Partially Disbursed': 5, 'Dispatched': 5, 'Partially Delivered': 5, 'Material Discrepancy Raised': 5,
-      'Delivered - GRN Logged': 6, 'Closed / Completed': 6 
+      'Delivered - GRN Logged': 6, 'Closed / Completed': 6, 'Contract Terminated & Closed': 6 
     };
     const currentStep = statusMap[currentStatus] || 1;
     if (currentStep > stepIndex) return 'completed';
@@ -353,7 +381,8 @@ export default function SiteCoordinatorDashboard() {
       <datalist id="dynamic-material-types">
         {dynamicMaterialTypes.map((type, idx) => <option key={idx} value={type} />)}
       </datalist>
-      {/* 🎯 FIX: Validated Project Code Datalist */}
+
+      {/* 🎯 ACTIVE PROJECTS DATALIST (Closed Projects Excluded Automatically) */}
       <datalist id="registered-projects-list">
         {registeredProjects.map((p, idx) => (
           <option key={idx} value={p.project_code}>{p.project_name}</option>
@@ -369,7 +398,6 @@ export default function SiteCoordinatorDashboard() {
           <div className="flex gap-1.5 bg-slate-100 p-1.5 rounded-xl border border-slate-200 w-max min-w-full">
             <Button variant={activeTab === 'new_request' ? 'primary' : 'ghost'} onClick={() => setActiveTab('new_request')} className="text-[11px] md:text-xs py-2 px-3 whitespace-nowrap flex-1">New Material Request</Button>
             
-            {/* 🎯 UPDATED TAB: Employee & Vendor Expense Claims */}
             <Button variant={activeTab === 'expense_claim' ? 'primary' : 'ghost'} onClick={() => setActiveTab('expense_claim')} className="text-[11px] md:text-xs py-2 px-3 whitespace-nowrap flex-1 border border-transparent">
               <FileOutput size={14} className="mr-1.5 hidden sm:inline" /> Submit Expense Claim
             </Button>
@@ -382,7 +410,8 @@ export default function SiteCoordinatorDashboard() {
 
       {alert && (
         <div className={`p-4 rounded-xl flex items-center space-x-3 border shadow-sm ${alert.type === 'success' ? 'bg-emerald-50 border-emerald-200 text-emerald-800' : 'bg-rose-50 border-rose-200 text-rose-800'}`}>
-          <CheckCircle2 size={18} className="flex-shrink-0" /> <span className="font-semibold text-xs md:text-sm">{alert.message}</span>
+          {alert.type === 'success' ? <CheckCircle2 size={18} className="flex-shrink-0" /> : <AlertTriangle size={18} className="flex-shrink-0" />}
+          <span className="font-semibold text-xs md:text-sm">{alert.message}</span>
         </div>
       )}
 
@@ -392,7 +421,7 @@ export default function SiteCoordinatorDashboard() {
           <Card className="p-4 md:p-5 space-y-4">
             <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
               
-              {/* 🎯 FIX: Validated Project Input */}
+              {/* 🎯 Validated Active Project Input with Closed-Project Warning */}
               <div className="flex flex-col space-y-1">
                 <label className="text-[10px] md:text-[11px] font-bold text-slate-500 uppercase tracking-wider">Project Code *</label>
                 <input 
@@ -402,12 +431,24 @@ export default function SiteCoordinatorDashboard() {
                   onChange={e => {
                     const val = e.target.value;
                     setProjectCode(val);
-                    const match = registeredProjects.find(p => p.project_code === val);
-                    if (match) setProjectName(match.project_name);
+                    const match = registeredProjects.find(p => p.project_code?.toLowerCase() === val.trim().toLowerCase());
+                    if (match) {
+                      setProjectName(match.project_name);
+                      if (match.default_pm_id && !projectManagerId) {
+                        setProjectManagerId(String(match.default_pm_id));
+                      }
+                    }
                   }}
-                  placeholder="Type or select Project Code..."
-                  className="w-full bg-slate-50 border border-slate-200 rounded-xl px-4 py-2.5 text-xs md:text-sm font-semibold text-[#2c2a57] outline-none focus:bg-white focus:border-[#2c2a57] transition-all"
+                  placeholder="Type or select Active Project Code..."
+                  className={`w-full bg-slate-50 border rounded-xl px-4 py-2.5 text-xs md:text-sm font-semibold text-[#2c2a57] outline-none focus:bg-white transition-all ${
+                    isCodeClosed(projectCode) ? 'border-rose-500 bg-rose-50 text-rose-800' : 'border-slate-200 focus:border-[#2c2a57]'
+                  }`}
                 />
+                {isCodeClosed(projectCode) && (
+                  <span className="text-[11px] font-bold text-rose-600 flex items-center gap-1 pt-1">
+                    <Lock size={12} /> This project is CLOSED & LOCKED. New requests are disabled.
+                  </span>
+                )}
               </div>
               <Input label="Project Name *" required value={projectName} onChange={e => setProjectName(e.target.value)} placeholder="e.g. Jamnagar Plant Block C" />
             </div>
@@ -487,13 +528,13 @@ export default function SiteCoordinatorDashboard() {
             
             <div className="p-4 border-t border-slate-100 bg-slate-50 flex flex-col sm:flex-row justify-between items-center gap-3">
               <Button type="button" variant="secondary" onClick={addRow} className="w-full sm:w-auto text-xs py-2.5"><Plus size={14} /> <span>Add Row Item</span></Button>
-              <Button type="submit" variant="success" disabled={loading} className="w-full sm:w-auto text-xs py-2.5 shadow-sm"><Send size={14} /> <span>Submit Matrix</span></Button>
+              <Button type="submit" variant="success" disabled={loading || isCodeClosed(projectCode)} className="w-full sm:w-auto text-xs py-2.5 shadow-sm"><Send size={14} /> <span>Submit Matrix</span></Button>
             </div>
           </Card>
         </form>
       )}
 
-      {/* 🎯 UPDATED VIEW: EMPLOYEE & VENDOR SITE EXPENSE CLAIM FORM */}
+      {/* 🎯 EMPLOYEE & VENDOR SITE EXPENSE CLAIM FORM */}
       {activeTab === 'expense_claim' && (
         <form onSubmit={handleExpenseSubmit} className="space-y-6 max-w-3xl mx-auto animate-in fade-in duration-300">
           <Card className="overflow-hidden border-indigo-200 shadow-md">
@@ -511,8 +552,6 @@ export default function SiteCoordinatorDashboard() {
                   </p>
                 </div>
               </div>
-
-              {/* EXPENSE TYPE TOGGLE */}
               <div className="flex bg-black/20 p-1 rounded-xl shrink-0">
                 <button
                   type="button"
@@ -542,7 +581,6 @@ export default function SiteCoordinatorDashboard() {
             </div>
             
             <div className="p-6 space-y-6 bg-white">
-              {/* SECTION 1: PROJECT, PM & CLAIMANT/VENDOR DETAILS */}
               <div className="bg-slate-50 p-4 rounded-xl border border-slate-200 space-y-4">
                 <h3 className="text-[10px] font-black uppercase text-slate-400 tracking-widest border-b border-slate-200 pb-2">
                   1. Project, Approving PM & {expenseType === 'Vendor' ? 'Vendor' : 'Employee'} Identification
@@ -558,14 +596,25 @@ export default function SiteCoordinatorDashboard() {
                       onChange={e => {
                         const val = e.target.value;
                         setExpenseProjectCode(val);
-                        const match = registeredProjects.find(p => p.project_code === val);
-                        if (match) setExpenseProjectName(match.project_name);
+                        const match = registeredProjects.find(p => p.project_code?.toLowerCase() === val.trim().toLowerCase());
+                        if (match) {
+                          setExpenseProjectName(match.project_name);
+                          if (match.default_pm_id && !expensePmId) {
+                            setExpensePmId(String(match.default_pm_id));
+                          }
+                        }
                       }}
-                      placeholder="Type or select Project Code..."
-                      className="w-full bg-white border border-slate-200 rounded-xl px-4 py-2.5 text-xs md:text-sm font-semibold text-[#2c2a57] outline-none focus:border-indigo-400 transition-all shadow-3xs"
+                      placeholder="Type or select Active Project Code..."
+                      className={`w-full bg-white border rounded-xl px-4 py-2.5 text-xs md:text-sm font-semibold text-[#2c2a57] outline-none transition-all shadow-3xs ${
+                        isCodeClosed(expenseProjectCode) ? 'border-rose-500 bg-rose-50 text-rose-800' : 'border-slate-200 focus:border-indigo-400'
+                      }`}
                     />
+                    {isCodeClosed(expenseProjectCode) && (
+                      <span className="text-[11px] font-bold text-rose-600 flex items-center gap-1 pt-1">
+                        <Lock size={12} /> This project is CLOSED & LOCKED. New claims are disabled.
+                      </span>
+                    )}
                   </div>
-
                   <Input 
                     label="Project Name *" 
                     required 
@@ -573,7 +622,6 @@ export default function SiteCoordinatorDashboard() {
                     onChange={e => setExpenseProjectName(e.target.value)} 
                     placeholder="e.g. Jamnagar Plant Block C" 
                   />
-
                   <div className="flex flex-col space-y-1.5 sm:col-span-2">
                     <label className="text-[10px] md:text-[11px] font-bold text-rose-700 uppercase tracking-wider">
                       Assign Project Manager (Approval Gate) *
@@ -590,7 +638,6 @@ export default function SiteCoordinatorDashboard() {
                       ))}
                     </select>
                   </div>
-
                   {expenseType === 'Employee' ? (
                     <>
                       <Input label="Employee Code *" required value={claimEmpCode} onChange={e => setClaimEmpCode(e.target.value)} placeholder="e.g. EMP-1045" />
@@ -605,7 +652,6 @@ export default function SiteCoordinatorDashboard() {
                 </div>
               </div>
 
-              {/* SECTION 2: EXPENSE DETAILS & RECEIPT */}
               <div className="bg-slate-50 p-4 rounded-xl border border-slate-200 space-y-4">
                 <h3 className="text-[10px] font-black uppercase text-slate-400 tracking-widest border-b border-slate-200 pb-2">2. Expense Details & Receipt</h3>
                 
@@ -634,7 +680,6 @@ export default function SiteCoordinatorDashboard() {
                   </div>
                   <Input label="Total Amount Claimed (₹) *" type="number" required value={claimAmount} onChange={e => setClaimAmount(e.target.value)} placeholder="e.g. 1500" />
                 </div>
-
                 <Input 
                   label="Site Purpose / Expense Notes (Optional)" 
                   value={claimRemarks} 
@@ -655,7 +700,6 @@ export default function SiteCoordinatorDashboard() {
                 </div>
               </div>
 
-              {/* SECTION 3: CLIENT BILLING CONFIGURATION */}
               <div className="bg-amber-50/50 p-4 rounded-xl border border-amber-200 space-y-3">
                 <h3 className="text-[10px] font-black uppercase text-amber-600 tracking-widest border-b border-amber-200 pb-2">3. Client Billing Configuration</h3>
                 
@@ -685,7 +729,7 @@ export default function SiteCoordinatorDashboard() {
             </div>
             
             <div className="p-5 bg-slate-50 border-t border-slate-200 flex justify-end">
-              <Button type="submit" variant="primary" disabled={loading} className={`w-full sm:w-auto px-8 py-3 text-xs shadow-md ${expenseType === 'Vendor' ? 'bg-[#2c2a57] hover:bg-slate-800' : 'bg-indigo-600 hover:bg-indigo-700'}`}>
+              <Button type="submit" variant="primary" disabled={loading || isCodeClosed(expenseProjectCode)} className={`w-full sm:w-auto px-8 py-3 text-xs shadow-md ${expenseType === 'Vendor' ? 'bg-[#2c2a57] hover:bg-slate-800' : 'bg-indigo-600 hover:bg-indigo-700'}`}>
                 {loading ? "Uploading..." : `Submit ${expenseType} Expense to PM`}
               </Button>
             </div>
@@ -807,9 +851,12 @@ export default function SiteCoordinatorDashboard() {
           ) : (
             history.map((ticket) => {
               
+              const projectIsLocked = isCodeClosed(ticket.project_code);
               const canLogGrn = 
-                ['Dispatched', 'Partially Delivered', 'Partially Disbursed'].includes(ticket.status) || 
-                (ticket.status === 'Delivered - GRN Logged' && ['VEHICLE', 'ACCOMMODATION', 'SUBSCRIPTION'].includes(ticket.category));
+                !projectIsLocked && (
+                  ['Dispatched', 'Partially Delivered', 'Partially Disbursed'].includes(ticket.status) || 
+                  (ticket.status === 'Delivered - GRN Logged' && ['VEHICLE', 'ACCOMMODATION', 'SUBSCRIPTION'].includes(ticket.category))
+                );
               
               const isFirstTime = ['Dispatched', 'Partially Disbursed'].includes(ticket.status);
               const buttonText = isFirstTime ? "Log Initial Receipt/GRN" : "Upload Next Monthly Log";
@@ -822,6 +869,11 @@ export default function SiteCoordinatorDashboard() {
                       <div className="flex flex-wrap items-center gap-2">
                         <span className="font-mono text-[#2c2a57] font-black text-xs md:text-sm">{ticket.ticket_number}</span>
                         <span className="text-[9px] md:text-[10px] font-bold text-slate-500 bg-white px-2 py-0.5 rounded border border-slate-200 uppercase tracking-tight">Cost Center: {ticket.project_code}</span>
+                        {projectIsLocked && (
+                          <span className="text-[9px] font-black bg-rose-100 text-rose-700 border border-rose-200 px-2 py-0.5 rounded uppercase flex items-center gap-1">
+                            <Lock size={9} /> Project Closed
+                          </span>
+                        )}
                       </div>
                       <h3 className="text-[#2c2a57] text-xs md:text-sm font-bold mt-1 line-clamp-1">{ticket.project_name}</h3>
                     </div>
@@ -829,7 +881,6 @@ export default function SiteCoordinatorDashboard() {
                       <StatusBadge status={ticket.status} />
                     </div>
                   </div>
-
                   <div className="overflow-x-auto custom-scrollbar pb-2">
                     <div className="grid grid-cols-5 min-w-[550px] md:min-w-full gap-2 relative pt-2">
                       
@@ -849,7 +900,6 @@ export default function SiteCoordinatorDashboard() {
                         </div>
                         <span className={`text-[9px] md:text-[10px] font-bold mt-2 tracking-tight ${getStepStatus(ticket.status, 1) === 'active' ? 'text-indigo-600' : 'text-slate-600'}`}>Site Handshake</span>
                       </div>
-
                       <div className="text-center flex flex-col items-center relative group">
                         <div className={`w-7 h-7 md:w-8 md:h-8 rounded-full flex items-center justify-center border-2 font-bold text-[10px] md:text-xs transition-all relative ${
                           getStepStatus(ticket.status, 2) === 'completed' ? 'bg-emerald-50 border-emerald-400 text-emerald-600' :
@@ -866,7 +916,6 @@ export default function SiteCoordinatorDashboard() {
                         </div>
                         <span className={`text-[9px] md:text-[10px] font-bold mt-2 tracking-tight ${getStepStatus(ticket.status, 2) === 'active' ? 'text-cyan-600' : 'text-slate-400'}`}>Sourcing Hub</span>
                       </div>
-
                       <div className="text-center flex flex-col items-center relative group">
                         <div className={`w-7 h-7 md:w-8 md:h-8 rounded-full flex items-center justify-center border-2 font-bold text-[10px] md:text-xs transition-all relative ${
                           getStepStatus(ticket.status, 3) === 'completed' ? 'bg-emerald-50 border-emerald-400 text-emerald-600' :
@@ -883,7 +932,6 @@ export default function SiteCoordinatorDashboard() {
                         </div>
                         <span className={`text-[9px] md:text-[10px] font-bold mt-2 tracking-tight ${getStepStatus(ticket.status, 3) === 'active' ? 'text-amber-600' : 'text-slate-400'}`}>Mgmt Approval</span>
                       </div>
-
                       <div className="text-center flex flex-col items-center relative group">
                         <div className={`w-7 h-7 md:w-8 md:h-8 rounded-full flex items-center justify-center border-2 font-bold text-[10px] md:text-xs transition-all relative ${
                           getStepStatus(ticket.status, 4) === 'completed' ? 'bg-emerald-50 border-emerald-400 text-emerald-600' :
@@ -900,7 +948,6 @@ export default function SiteCoordinatorDashboard() {
                         </div>
                         <span className={`text-[9px] md:text-[10px] font-bold mt-2 tracking-tight ${getStepStatus(ticket.status, 4) === 'active' ? 'text-purple-600' : 'text-slate-400'}`}>Finance & PO</span>
                       </div>
-
                       <div className="text-center flex flex-col items-center relative group">
                         <div className={`w-7 h-7 md:w-8 md:h-8 rounded-full flex items-center justify-center border-2 font-bold text-[10px] md:text-xs transition-all relative ${
                           getStepStatus(ticket.status, 5) === 'completed' ? 'bg-[#0b9c54] border-[#0b9c54] text-white' :
@@ -921,7 +968,6 @@ export default function SiteCoordinatorDashboard() {
                       </div>
                     </div>
                   </div>
-
                   {canLogGrn && (
                     <div className="bg-slate-50 p-3 md:p-4 border border-slate-200 rounded-xl flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3">
                       <div>
@@ -937,7 +983,6 @@ export default function SiteCoordinatorDashboard() {
                       </Button>
                     </div>
                   )}
-
                   {ticket.status === 'Material Discrepancy Raised' && (
                     <div className="bg-rose-50 p-3 md:p-3.5 border border-rose-200 rounded-xl flex items-start gap-3">
                       <ShieldAlert size={18} className="text-rose-600 shrink-0 mt-0.5" />
@@ -981,7 +1026,6 @@ export default function SiteCoordinatorDashboard() {
                 </div>
               </div>
 
-              {/* Inspection Condition Selector */}
               <div className="space-y-2">
                 <label className="text-[10px] font-black text-slate-400 uppercase tracking-widest block">Select Delivery Inspection Outcome *</label>
                 <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
@@ -1016,7 +1060,6 @@ export default function SiteCoordinatorDashboard() {
                 </div>
               </div>
 
-              {/* Dynamic Fields for Discrepancy */}
               {receiptType === 'DISCREPANCY' && (
                 <div className="bg-rose-50/60 border border-rose-200 p-3 sm:p-4 rounded-xl space-y-2 animate-in fade-in duration-200">
                   <div className="space-y-1">
@@ -1036,7 +1079,6 @@ export default function SiteCoordinatorDashboard() {
                 </div>
               )}
 
-              {/* 🎯 ONLY SHOW VEHICLE VARIABLE USAGE FOR VEHICLE LEASES */}
               {grnModalTicket?.category === 'VEHICLE' && (
                 <div className="bg-indigo-50/40 border border-indigo-100 p-3 sm:p-4 rounded-xl space-y-3">
                   <label className="text-[10px] font-black text-indigo-800 uppercase tracking-widest block border-b border-indigo-100 pb-1.5">
@@ -1068,7 +1110,6 @@ export default function SiteCoordinatorDashboard() {
                 </div>
               )}
 
-              {/* Form Fields */}
               <div className="space-y-3 sm:space-y-4">
                 <Input 
                   label={receiptType === 'DISCREPANCY' ? "Detailed Defect Description & Remarks *" : "Delivery Notes & Inspector Remarks"} 

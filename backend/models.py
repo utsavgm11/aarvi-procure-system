@@ -332,3 +332,42 @@ class SystemNotification(Base):
     link = Column(String(255), nullable=True)
     is_read = Column(Boolean, default=False, index=True)
     created_at = Column(DateTime, default=get_ist_time)
+
+
+# =====================================================================
+# 🎯 UPDATE #5: 3-STEP PROJECT CLOSURE & FINANCIAL HARD-LOCK LEDGER
+# =====================================================================
+class ProjectClosure(Base):
+    __tablename__ = "project_closures"
+
+    id = Column(Integer, primary_key=True, index=True, autoincrement=True)
+    project_code = Column(String(100), unique=True, nullable=False, index=True)
+    project_name = Column(String(255), nullable=True)
+
+    # Lifecycle Status: "Active", "Closure Requested - Pending PM", "PM Cleared - Pending Final Closure", "PROJECT CLOSED"
+    status = Column(String(100), default="Active", index=True)
+    origin_source = Column(String(100), default="Site Initiated Closure")  # "Site Initiated Closure" or "Purchase Direct Closure"
+
+    # Step 1: Closure Initiation
+    requested_by_id = Column(Integer, ForeignKey("users.id"), nullable=True)
+    requested_by_name = Column(String(255), nullable=True)
+    requested_by_role = Column(String(100), nullable=True)
+    handover_date = Column(String(50), nullable=True)
+    deposit_recovery_notes = Column(Text, nullable=True)
+    request_remarks = Column(Text, nullable=True)
+    requested_at = Column(DateTime, nullable=True)
+
+    # Step 2: Project Manager Handover Approval
+    assigned_pm_id = Column(Integer, ForeignKey("users.id"), nullable=True)
+    pm_approved_by = Column(String(255), nullable=True)
+    pm_remarks = Column(Text, nullable=True)
+    pm_approved_at = Column(DateTime, nullable=True)
+
+    # Step 3: Accounts / Director Final Financial Seal & Hard Lock
+    finalized_by = Column(String(255), nullable=True)
+    finalized_role = Column(String(100), nullable=True)
+    final_remarks = Column(Text, nullable=True)
+    finalized_at = Column(DateTime, nullable=True)
+    terminated_leases_count = Column(Integer, default=0)
+
+    updated_at = Column(DateTime, default=get_ist_time, onupdate=get_ist_time)

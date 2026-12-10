@@ -15,6 +15,7 @@ import MasterPOLedgerDesk from './components/MasterPOLedgerDesk';
 import AccountsDesk from './components/AccountsDesk';
 import ManagerRequestPortal from './components/ManagerRequestPortal';
 import InvoiceRecoveryDashboard from './components/InvoiceRecoveryDashboard';
+import ProjectDirectoryDesk from './components/ProjectDirectoryDesk'; // 🎯 UPDATE #5: PROJECTS 360° & CLOSURE HUB
 
 // 🎯 Smart Root Router Landing Check Wrapper
 const getRoleHomePath = (role) => {
@@ -119,6 +120,28 @@ function AppRoutes({ userSession, setUserSession }) {
           </RoleRoute>
         } />
 
+        {/* 🎯 UPDATE #5: PROJECTS 360° PORTFOLIO & 3-STEP CLOSURE COMMAND CENTER */}
+        <Route path="projects" element={
+          <RoleRoute
+            allowedRoles={[
+              'Site Coordinator',
+              'Site Manager',
+              'Purchase Executive',
+              'Project Manager',
+              'Accounts',
+              'Accounts Executive',
+              'Finance Manager',
+              'Invoice Team',
+              'IT Manager',
+              'Director',
+              'Admin'
+            ]}
+            userRole={currentRole}
+          >
+            <ProjectDirectoryDesk currentUser={userSession} />
+          </RoleRoute>
+        } />
+
         {/* ⚡ FAST-TRACK ROUTES */}
         <Route path="direct-procurement" element={
           <RoleRoute allowedRoles={['Project Manager', 'IT Manager', 'Director', 'Admin']} userRole={currentRole}>
@@ -162,9 +185,12 @@ function AppRoutes({ userSession, setUserSession }) {
         } />
 
         {/* 🔔 NOTIFICATION LINK ALIASES & FALLBACK REDIRECTS (No Dead "Coming Soon" Landing) */}
+        <Route path="dashboard/raise" element={<Navigate to="/field-workspace" replace />} />
         <Route path="dashboard/handshake" element={<Navigate to="/field-workspace" replace />} />
         <Route path="dashboard/vetting" element={<Navigate to={currentRole === 'Project Manager' ? '/vetting' : '/vetting-gateway'} replace />} />
         <Route path="dashboard/sourcing" element={<Navigate to="/sourcing-hub" replace />} />
+        <Route path="dashboard/po-ledger" element={<Navigate to="/po-ledger" replace />} />
+        <Route path="dashboard/projects" element={<Navigate to="/projects" replace />} />
         <Route path="dashboard/management" element={<Navigate to={getRoleHomePath(currentRole)} replace />} />
         <Route path="inbox" element={<Navigate to={getRoleHomePath(currentRole)} replace />} />
         <Route path="dashboard" element={<Navigate to={getRoleHomePath(currentRole)} replace />} />
