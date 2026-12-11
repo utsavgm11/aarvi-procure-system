@@ -17,17 +17,21 @@ export default function Login({ onLoginSuccess }) {
     e.preventDefault();
     setLoading(true);
     setError(null);
-
     try {
-      const res = await axios.post(`${API_BASE_URL}/auth/login`, { email, password });
+      const res = await axios.post(`${API_BASE_URL}/auth/login`, {
+        email: email.trim(),
+        password,
+        remember_me: rememberMe
+      });
       const userProfile = res.data;
       
       if (rememberMe) {
         localStorage.setItem('aarvi_session', JSON.stringify(userProfile));
+        sessionStorage.removeItem('aarvi_session');
       } else {
         sessionStorage.setItem('aarvi_session', JSON.stringify(userProfile));
+        localStorage.removeItem('aarvi_session');
       }
-
       onLoginSuccess(userProfile);
     } catch (err) {
       setError(err.response?.data?.detail || "System connection failed. Try again.");
@@ -42,13 +46,10 @@ export default function Login({ onLoginSuccess }) {
       {/* LEFT SIDE: PREMIUM VISUAL PANE (Hidden on Mobile/Tablet) */}
       <div className="hidden lg:flex lg:w-1/2 bg-[#2c2a57] relative overflow-hidden flex-col justify-between p-12 shadow-2xl z-10">
         
-        {/* Abstract Background Mesh Blurs */}
         <div className="absolute top-[-20%] left-[-10%] w-[600px] h-[600px] bg-indigo-500/10 rounded-full blur-[120px] pointer-events-none"></div>
         <div className="absolute bottom-[-10%] right-[-10%] w-[500px] h-[500px] bg-emerald-500/10 rounded-full blur-[100px] pointer-events-none"></div>
         
-        {/* Top Floating Logo Group */}
         <div className="flex items-center space-x-3 bg-white/10 backdrop-blur-md border border-white/10 rounded-2xl px-4 py-2.5 w-max select-none">
-          {/* 🎯 FIXED: Removed brightness-0 invert filter block so core assets render flawlessly */}
           <img src={aarviLogo} alt="Aarvi Logo" className="h-7 w-auto object-contain" />
           <div className="flex items-baseline space-x-1 border-l border-white/20 pl-3">
             <span className="text-base font-extrabold text-white tracking-tight">aarvi</span>
@@ -56,7 +57,6 @@ export default function Login({ onLoginSuccess }) {
           </div>
         </div>
 
-        {/* Core Value Proposition Copy */}
         <div className="max-w-xl space-y-4 my-auto relative z-20">
           <div className="inline-flex items-center space-x-2 bg-emerald-500/10 text-emerald-400 border border-emerald-500/20 text-[10px] font-black tracking-widest uppercase px-3 py-1 rounded-full">
             <ShieldCheck size={12} /> <span>Military-Grade Internal Node</span>
@@ -72,17 +72,15 @@ export default function Login({ onLoginSuccess }) {
           </p>
         </div>
 
-        {/* Footer Technical Metadata */}
         <div className="flex items-center justify-between text-[11px] font-mono font-bold text-slate-400 select-none relative z-20">
-          <span>SYSTEM VER: v3.2.0-PROD</span>
-          <span>GATEWAY: SSL_SECURE</span>
+          <span>SYSTEM VER: v3.5.0-PROD</span>
+          <span>GATEWAY: JWT_BCRYPT_SSL</span>
         </div>
       </div>
 
       {/* RIGHT SIDE: AUTHENTICATION INTERFACE TERMINAL */}
       <div className="w-full lg:w-1/2 flex flex-col justify-between p-6 sm:p-12 md:p-20 bg-white relative">
         
-        {/* Subtle top banner visible only on mobile viewports */}
         <div className="lg:hidden flex items-center justify-between border-b border-slate-100 pb-4 mb-6 select-none">
           <div className="flex items-center space-x-2">
             <img src={aarviLogo} alt="Aarvi Logo" className="h-8 w-auto object-contain" />
@@ -90,12 +88,10 @@ export default function Login({ onLoginSuccess }) {
               aarvi<span className="font-normal text-slate-400">Procure</span>
             </span>
           </div>
-          <span className="text-[9px] font-mono font-black text-slate-400 bg-slate-100 px-2 py-0.5 rounded border border-slate-200">v3.2.0</span>
+          <span className="text-[9px] font-mono font-black text-slate-400 bg-slate-100 px-2 py-0.5 rounded border border-slate-200">v3.5.0</span>
         </div>
 
         <div className="my-auto max-w-md w-full mx-auto space-y-8">
-          
-          {/* Section Typography Intro */}
           <div className="space-y-1">
             <h2 className="text-2xl font-black text-slate-900 tracking-tight">
               Authorize Device Connection
@@ -105,7 +101,6 @@ export default function Login({ onLoginSuccess }) {
             </p>
           </div>
 
-          {/* Dynamic Error Boundary Card Alert */}
           {error && (
             <div className="bg-rose-50/50 border border-rose-200/60 text-rose-700 p-3.5 rounded-xl text-xs font-bold flex items-center gap-3 animate-in fade-in zoom-in-95 duration-200">
               <AlertCircle size={16} className="shrink-0 text-rose-500" />
@@ -113,9 +108,7 @@ export default function Login({ onLoginSuccess }) {
             </div>
           )}
 
-          {/* Core Interactive Credentials Form */}
           <form className="space-y-5" onSubmit={handleLogin}>
-            
             <div className="space-y-1.5">
               <label className="block text-[10px] font-black text-slate-400 uppercase tracking-widest">
                 Company Endpoint Email
@@ -154,7 +147,6 @@ export default function Login({ onLoginSuccess }) {
               </div>
             </div>
 
-            {/* Custom Styled Tactile Switch for Remember Me Option */}
             <div className="flex items-center justify-between pt-1 select-none">
               <label className="flex items-center cursor-pointer group">
                 <div className="relative">
@@ -169,12 +161,11 @@ export default function Login({ onLoginSuccess }) {
                   <div className={`absolute top-0.5 left-0.5 bg-white w-3 h-3 rounded-full shadow-sm transition-transform duration-200 ${rememberMe ? 'translate-x-4' : ''}`}></div>
                 </div>
                 <span className="ml-2.5 text-xs font-bold text-slate-500 group-hover:text-slate-700 transition-colors">
-                  Remember my access status
+                  Remember my access status (7 Days)
                 </span>
               </label>
             </div>
 
-            {/* Action Dispatch Execution Button */}
             <button
               type="submit" 
               disabled={loading}
@@ -190,10 +181,8 @@ export default function Login({ onLoginSuccess }) {
               )}
             </button>
           </form>
-
         </div>
 
-        {/* Universal Footer Corporate Markings */}
         <p className="text-center text-[11px] text-slate-400 font-bold tracking-tight select-none mt-12 lg:mt-0">
           Aarvi Encon Limited © {new Date().getFullYear()}. Protected Corporate Intranet Data.
         </p>

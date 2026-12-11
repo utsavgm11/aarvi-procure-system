@@ -1,0 +1,43 @@
+name: Nightly Encrypted Neon DB Backup
+
+on:
+  schedule:
+    # Runs daily at 18:30 UTC (12:00 AM Midnight IST)
+    - cron: '30 18 * * *'
+  workflow_dispatch: # Allows 1-click manual backup anytime from GitHub Actions tab
+
+jobs:
+  backup-neon-postgres:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Install PostgreSQL 16 Client & GPG
+        run: |
+          sudo sh -c 'echo "deb http://apt.postgresql.org/pub/repos/apt $(lsb_release -cs)-pgdg main" > /etc/apt/sources.list.d/pgdg.list'
+          wget --quiet -O - https://www.postgresql.org/media/keys/ACCC4CF8.asc | sudo apt-key add -
+          sudo apt-get update
+          sudo apt-get install -y postgresql-client-16 gnupg gzip
+
+      - name: Dump, Compress & AES-256 Encrypt Neon Database
+        env:
+          DATABASE_URL: ${{ secrets.NEON_DIRECT_DATABASE_URL }}
+          BACKUP_PASSPHRASE: ${{ secrets.BACKUP_ENCRYPTION_PASSPHRASE }}
+        run: |
+          TIMESTAMP=$(TZ='Asia/Kolkata' date +"%Y-%m-%d_%H-%M_IST")
+          RAW_FILE="aarvi_erp_backup_${TIMESTAMP}.sql.gz"
+          ENC_FILE="${RAW_FILE}.gpg"
+
+          pg_dump "$DATABASE_URL" --no-owner --no-acl --clean --if-exists | gzip > "$RAW_FILE"
+
+          gpg --batch --yes --symmetric --cipher-algo AES256 \
+              --passphrase "$BACKUP_PASSPHRASE" \
+              -o "$ENC_FILE" "$RAW_FILE"
+
+          rm -f "$RAW_FILE"
+          echo "ENCRYPTED_FILE=$ENC_FILE" >> $GITHUB_ENV
+
+      - name: Retain Encrypted Off-Site Backup Artifact (90 Days)
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.ENCRYPTED_FILE }}
+          path: ${{ env.ENCRYPTED_FILE }}
+          retention-days: 90

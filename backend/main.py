@@ -4,13 +4,18 @@ import os
 import shutil
 import io
 import re
+import time
+import secrets
+import hashlib
+import jwt
+import bcrypt
 from typing import List, Optional, Union
 from datetime import date, datetime, timedelta
 from pydantic import BaseModel
-from fastapi import FastAPI, Depends, HTTPException, BackgroundTasks, UploadFile, File, Form
+from fastapi import FastAPI, Depends, HTTPException, BackgroundTasks, UploadFile, File, Form, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
-from fastapi.responses import StreamingResponse
+from fastapi.responses import StreamingResponse, JSONResponse
 from sqlalchemy.orm import Session
 from sqlalchemy import or_, text
 from database import get_db, SessionLocal
@@ -30,7 +35,15 @@ from docx.enum.table import WD_TABLE_ALIGNMENT
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("AarviProcure")
 
-app = FastAPI(title="Aarvi Encon - Workflow ERP Engine", version="3.4.0")
+# 🛡️ Disable public /docs, /redoc, and /openapi.json in production so attackers cannot map APIs
+ENABLE_API_DOCS = os.getenv("ENABLE_API_DOCS", "false").lower() == "true"
+app = FastAPI(
+    title="Aarvi Encon - Workflow ERP Engine",
+    version="3.5.0",
+    docs_url="/docs" if ENABLE_API_DOCS else None,
+    redoc_url="/redoc" if ENABLE_API_DOCS else None,
+    openapi_url="/openapi.json" if ENABLE_API_DOCS else None,
+)
 
 # 🎯 Configure Cloudinary securely
 cloudinary.config(
@@ -45,24 +58,119 @@ os.makedirs(UPLOAD_DIR, exist_ok=True)
 os.makedirs("storage/po_templates", exist_ok=True)
 app.mount("/storage", StaticFiles(directory="storage"), name="storage")
 
+# 🛡️ JWT & BCRYPT CRYPTOGRAPHIC ENGINE + BRUTE-FORCE RATE LIMITER
+JWT_ALGORITHM = "HS256"
+JWT_SECRET_KEY = os.getenv("JWT_SECRET_KEY") or hashlib.sha256(
+    (os.getenv("DATABASE_URL", "") + os.getenv("CLOUDINARY_API_SECRET", "aarvi-prod-fallback-key")).encode("utf-8")
+).hexdigest()
+
+LOGIN_ATTEMPTS = {}  # key: "ip|email" -> [timestamp, ...]
+MAX_LOGIN_ATTEMPTS = 5
+LOCKOUT_WINDOW_SECONDS = 900  # 15 minutes
+
+
+def hash_password_bcrypt(plain_password: str) -> str:
+    return bcrypt.hashpw(plain_password.encode("utf-8"), bcrypt.gensalt()).decode("utf-8")
+
+
+def verify_and_upgrade_password(db: Session, user_obj, plain_password: str) -> bool:
+    """Verifies bcrypt hashes AND seamlessly upgrades legacy plain-text passwords on login."""
+    stored = getattr(user_obj, "password_hash", "") or ""
+    if stored.startswith("$2b$") or stored.startswith("$2a$"):
+        try:
+            return bcrypt.checkpw(plain_password.encode("utf-8"), stored.encode("utf-8"))
+        except Exception:
+            return False
+    # Legacy plain-text match -> constant-time check + auto-upgrade to bcrypt in Neon
+    if secrets.compare_digest(stored, plain_password):
+        try:
+            user_obj.password_hash = hash_password_bcrypt(plain_password)
+            db.commit()
+        except Exception:
+            db.rollback()
+        return True
+    return False
+
+
+def create_access_token(user_obj, remember_me: bool = False) -> str:
+    exp_delta = timedelta(days=7) if remember_me else timedelta(hours=12)
+    now_utc = datetime.utcnow()
+    payload = {
+        "sub": str(user_obj.id),
+        "email": user_obj.email,
+        "role": user_obj.role,
+        "name": user_obj.name,
+        "iat": now_utc,
+        "exp": now_utc + exp_delta,
+    }
+    return jwt.encode(payload, JWT_SECRET_KEY, algorithm=JWT_ALGORITHM)
+
+
+# 🛡️ GLOBAL ZERO-TRUST JWT MIDDLEWARE & HTTP SECURITY HEADERS
+@app.middleware("http")
+async def security_and_jwt_middleware(request: Request, call_next):
+    path = request.url.path
+
+    is_public_route = (
+        request.method == "OPTIONS"
+        or path == "/"
+        or path == "/api/auth/login"
+        or path.startswith("/storage/")
+        or (path.startswith("/api/purchase-orders/") and (path.endswith("/download-pdf") or path.endswith("/download-docx")))
+        or (ENABLE_API_DOCS and path in ["/docs", "/redoc", "/openapi.json"])
+    )
+
+    if path.startswith("/api/") and not is_public_route:
+        auth_header = request.headers.get("Authorization", "")
+        token = ""
+        if auth_header.startswith("Bearer "):
+            token = auth_header.split(" ", 1)[1].strip()
+        elif request.query_params.get("token"):
+            token = request.query_params.get("token", "").strip()
+
+        if not token:
+            return JSONResponse(status_code=401, content={"detail": "Authentication required. Missing Bearer token."})
+
+        try:
+            decoded = jwt.decode(token, JWT_SECRET_KEY, algorithms=[JWT_ALGORITHM])
+            request.state.user = decoded
+        except jwt.ExpiredSignatureError:
+            return JSONResponse(status_code=401, content={"detail": "Session expired. Please log in again."})
+        except jwt.InvalidTokenError:
+            return JSONResponse(status_code=401, content={"detail": "Invalid security token."})
+
+        if path.startswith("/api/admin/") and decoded.get("role") not in ["Admin", "Purchase Executive"]:
+            return JSONResponse(status_code=403, content={"detail": "Insufficient privileges for IT Admin operations."})
+
+    response = await call_next(request)
+
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["X-Frame-Options"] = "SAMEORIGIN"
+    response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
+    response.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
+    return response
+
+
 # 2. Complete CORS Rules
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:5173", "https://aarvi-procure-system.vercel.app", "https://procure.aarviencon.com"], 
+    allow_origins=["http://localhost:5173", "https://aarvi-procure-system.vercel.app", "https://procure.aarviencon.com"],
     allow_credentials=True,
-    allow_methods=["*"], 
-    allow_headers=["*"], 
+    allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
+    allow_headers=["Authorization", "Content-Type", "Accept", "Origin"],
 )
+
 
 # 🎯 GLOBAL IST TIME ENGINE
 def get_ist_time():
     return datetime.utcnow() + timedelta(hours=5, minutes=30)
 
+
 # =========================================================================
-# 🎯 SAFE SCHEMA AUTO-MIGRATION (Update #1 + Update #2 + Update #3 Schema)
+# 🎯 SAFE SCHEMA AUTO-MIGRATION (Updates #1–#5 + Neon Cloud PO Templates)
 # =========================================================================
 def ensure_system_schema():
-    """Safely creates ARC, Notification & Project Closure tables and columns without breaking existing data."""
+    """Safely creates ARC, Notification, Project Closure & PO Template tables without breaking existing data."""
     db = SessionLocal()
     try:
         ticket_table = getattr(models.MaterialTicket, "__tablename__", "material_tickets")
@@ -70,11 +178,9 @@ def ensure_system_schema():
         quote_table = getattr(models.Quotation, "__tablename__", "quotations")
         po_table = getattr(models.PurchaseOrder, "__tablename__", "purchase_orders")
         ddl_statements = [
-            # Update #3: MaterialTicket Direct Origin & Creator columns
             f"ALTER TABLE {ticket_table} ADD COLUMN IF NOT EXISTS origin_source VARCHAR(100) DEFAULT 'Site Coordinator'",
             f"ALTER TABLE {ticket_table} ADD COLUMN IF NOT EXISTS created_by_name VARCHAR(255)",
             f"ALTER TABLE {ticket_table} ADD COLUMN IF NOT EXISTS created_by_role VARCHAR(100)",
-            # Update #1: ExpenseClaim columns
             f"ALTER TABLE {exp_table} ADD COLUMN IF NOT EXISTS expense_type VARCHAR(50) DEFAULT 'Employee'",
             f"ALTER TABLE {exp_table} ADD COLUMN IF NOT EXISTS project_name VARCHAR(255)",
             f"ALTER TABLE {exp_table} ADD COLUMN IF NOT EXISTS assigned_pm_id INTEGER",
@@ -86,12 +192,10 @@ def ensure_system_schema():
             f"ALTER TABLE {exp_table} ADD COLUMN IF NOT EXISTS pm_approved_at TIMESTAMP",
             f"ALTER TABLE {exp_table} ADD COLUMN IF NOT EXISTS submitted_by_id INTEGER",
             f"ALTER TABLE {exp_table} ADD COLUMN IF NOT EXISTS submitted_by_name VARCHAR(255)",
-            # Update #2: Quotation milestone & ARC link columns
             f"ALTER TABLE {quote_table} ADD COLUMN IF NOT EXISTS advance_percentage FLOAT DEFAULT 0.0",
             f"ALTER TABLE {quote_table} ADD COLUMN IF NOT EXISTS balance_due_days INTEGER DEFAULT 0",
             f"ALTER TABLE {quote_table} ADD COLUMN IF NOT EXISTS arc_id INTEGER",
             f"ALTER TABLE {quote_table} ADD COLUMN IF NOT EXISTS arc_number VARCHAR(100)",
-            # Update #2: PurchaseOrder ARC & Milestone Balance PM Gate columns
             f"ALTER TABLE {po_table} ADD COLUMN IF NOT EXISTS arc_id INTEGER",
             f"ALTER TABLE {po_table} ADD COLUMN IF NOT EXISTS arc_number VARCHAR(100)",
             f"ALTER TABLE {po_table} ADD COLUMN IF NOT EXISTS advance_percentage FLOAT DEFAULT 0.0",
@@ -100,7 +204,6 @@ def ensure_system_schema():
             f"ALTER TABLE {po_table} ADD COLUMN IF NOT EXISTS balance_pm_status VARCHAR(50) DEFAULT 'NONE'",
             f"ALTER TABLE {po_table} ADD COLUMN IF NOT EXISTS balance_invoice_url TEXT",
             f"ALTER TABLE {po_table} ADD COLUMN IF NOT EXISTS balance_remarks TEXT",
-            # Update #4: Persistent In-App Notifications Table
             """
             CREATE TABLE IF NOT EXISTS system_notifications (
                 id SERIAL PRIMARY KEY,
@@ -114,7 +217,6 @@ def ensure_system_schema():
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
             """,
-            # Update #2: Annual Rate Contracts (ARC) Master Table
             """
             CREATE TABLE IF NOT EXISTS rate_contracts (
                 id SERIAL PRIMARY KEY,
@@ -141,7 +243,6 @@ def ensure_system_schema():
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
             """,
-            # Update #2: ARC Drawdown Ledger Table
             """
             CREATE TABLE IF NOT EXISTS rate_contract_drawdowns (
                 id SERIAL PRIMARY KEY,
@@ -162,7 +263,6 @@ def ensure_system_schema():
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
             """,
-            # Update #5: 3-Step Project Closure & Financial Hard-Lock Table
             """
             CREATE TABLE IF NOT EXISTS project_closures (
                 id SERIAL PRIMARY KEY,
@@ -188,6 +288,13 @@ def ensure_system_schema():
                 terminated_leases_count INTEGER DEFAULT 0,
                 updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
+            """,
+            """
+            CREATE TABLE IF NOT EXISTS po_templates (
+                ref_id VARCHAR(120) PRIMARY KEY,
+                html_content TEXT NOT NULL,
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
             """
         ]
         for stmt in ddl_statements:
@@ -200,7 +307,6 @@ def ensure_system_schema():
         logger.warning(f"Schema check skipped or already up to date: {str(e)}")
     finally:
         db.close()
-
 
 def get_project_closure_map(db: Session) -> dict:
     """Returns a case-normalized dict mapping UPPER(project_code) -> project_closures row dict."""
@@ -1195,20 +1301,23 @@ async def upload_quotation_document(
     file: UploadFile = File(...)
 ):
     ext = os.path.splitext(file.filename)[1].lower()
-    if ext not in [".pdf", ".doc", ".docx"]:
-        raise HTTPException(status_code=400, detail="Unsupported format. Only PDF, DOC, and DOCX are allowed.")
+    if ext not in [".pdf", ".doc", ".docx", ".png", ".jpg", ".jpeg"]:
+        raise HTTPException(status_code=400, detail="Unsupported format. Only PDF, Word, and Images are allowed.")
     
     timestamp = get_ist_time().strftime("%Y%m%d_%H%M%S")
-    systematic_name = f"QUOTE_{ticket_number}_ROW{item_index}_OPT{option_index}_{timestamp}{ext}"
-    target_destination = os.path.join(UPLOAD_DIR, systematic_name)
+    public_id = f"QUOTE_{ticket_number}_ROW{item_index}_OPT{option_index}_{timestamp}"
     
     try:
-        with open(target_destination, "wb") as buffer:
-            shutil.copyfileobj(file.file, buffer)
+        upload_res = cloudinary.uploader.upload(
+            file.file,
+            public_id=public_id,
+            folder="aarvi_quotations",
+            resource_type="auto"
+        )
+        return {"file_url": upload_res.get("secure_url")}
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Disk write failure: {str(e)}")
-        
-    return {"file_url": f"/storage/quotation_files/{systematic_name}"}
+        logger.error(f"Cloudinary Quotation Upload Failed: {str(e)}")
+        raise HTTPException(status_code=500, detail="Failed to upload quotation document to cloud storage.")
 
 @app.post("/api/requisitions/{ticket_number}/quotations")
 def attach_vendor_quotations(
@@ -2229,23 +2338,43 @@ def get_purchase_orders_awaiting_signature(db: Session = Depends(get_db)):
 # 💾 SAVE & LOAD EDITED PO HTML TEMPLATES (Supports PO or REQ Ref)
 # -------------------------------------------------------------------
 @app.put("/api/purchase-orders/{ref_id}/template")
-def save_po_template(ref_id: str, payload: SaveTemplatePayload):
-    file_path = os.path.join("storage/po_templates", f"{ref_id}.html")
+def save_po_template(ref_id: str, payload: SaveTemplatePayload, db: Session = Depends(get_db)):
+    clean_ref = re.sub(r"[^A-Za-z0-9_\-]", "", ref_id)
     try:
-        with open(file_path, "w", encoding="utf-8") as f:
-            f.write(payload.html_content)
-        return {"message": "PO Template saved successfully."}
+        db.execute(
+            text("""
+                INSERT INTO po_templates (ref_id, html_content, updated_at)
+                VALUES (:rid, :html, :uat)
+                ON CONFLICT (ref_id)
+                DO UPDATE SET html_content = EXCLUDED.html_content, updated_at = EXCLUDED.updated_at
+            """),
+            {"rid": clean_ref, "html": payload.html_content, "uat": get_ist_time()}
+        )
+        db.commit()
+        return {"message": "PO Template saved securely to database."}
     except Exception as e:
+        db.rollback()
         raise HTTPException(status_code=500, detail=f"Failed to save template: {str(e)}")
 
+
 @app.get("/api/purchase-orders/{ref_id}/template")
-def get_po_template(ref_id: str):
-    file_path = os.path.join("storage/po_templates", f"{ref_id}.html")
+def get_po_template(ref_id: str, db: Session = Depends(get_db)):
+    clean_ref = re.sub(r"[^A-Za-z0-9_\-]", "", ref_id)
+    try:
+        row = db.execute(
+            text("SELECT html_content FROM po_templates WHERE ref_id = :rid"),
+            {"rid": clean_ref}
+        ).mappings().first()
+        if row and row.get("html_content"):
+            return {"html_content": row["html_content"]}
+    except Exception:
+        db.rollback()
+
+    file_path = os.path.join("storage/po_templates", f"{clean_ref}.html")
     if os.path.exists(file_path):
         with open(file_path, "r", encoding="utf-8") as f:
             return {"html_content": f.read()}
     return {"html_content": None}
-
 # -------------------------------------------------------------------
 # 🎯 1. NATIVE PDF ENDPOINT (Pure Python - Full T&C Template)
 # -------------------------------------------------------------------
@@ -3328,20 +3457,47 @@ async def upload_vendor_documents(
 class LoginPayload(BaseModel):
     email: str
     password: str
+    remember_me: Optional[bool] = False
+
 
 @app.post("/api/auth/login")
-def login_user(payload: LoginPayload, db: Session = Depends(get_db)):
-    user = db.query(models.User).filter(models.User.email == payload.email).first()
-    if not user or user.password_hash != payload.password:
+def login_user(payload: LoginPayload, request: Request, db: Session = Depends(get_db)):
+    client_ip = (request.headers.get("x-forwarded-for") or (request.client.host if request.client else "unknown")).split(",")[0].strip()
+    clean_email = payload.email.strip().lower()
+    attempt_key = f"{client_ip}|{clean_email}"
+    now_ts = time.time()
+
+    recent_attempts = [ts for ts in LOGIN_ATTEMPTS.get(attempt_key, []) if now_ts - ts < LOCKOUT_WINDOW_SECONDS]
+    if len(recent_attempts) >= MAX_LOGIN_ATTEMPTS:
+        raise HTTPException(
+            status_code=429,
+            detail="Too many failed login attempts. Account access from this IP is locked for 15 minutes."
+        )
+
+    user = db.query(models.User).filter(models.User.email.ilike(clean_email)).first()
+    if not user or not verify_and_upgrade_password(db, user, payload.password):
+        recent_attempts.append(now_ts)
+        LOGIN_ATTEMPTS[attempt_key] = recent_attempts
         raise HTTPException(status_code=401, detail="Invalid email or password.")
         
     if getattr(user, 'is_active', True) == False:
         raise HTTPException(status_code=403, detail="This account has been disabled by IT.")
+
+    LOGIN_ATTEMPTS.pop(attempt_key, None)
+    token = create_access_token(user, bool(payload.remember_me))
         
-    return {"id": user.id, "name": user.name, "email": user.email, "role": user.role, "empcode": getattr(user, 'empcode', 'N/A')}
+    return {
+        "id": user.id,
+        "name": user.name,
+        "email": user.email,
+        "role": user.role,
+        "empcode": getattr(user, 'empcode', 'N/A'),
+        "access_token": token
+    }
+
 
 # -------------------------------------------------------------------
-# 🛡️ IT ADMIN & USER MANAGEMENT LAYER
+# 🛡️ IT ADMIN & USER MANAGEMENT LAYER (BCRYPT HASHED)
 # -------------------------------------------------------------------
 class AdminCreateUserPayload(BaseModel):
     empcode: str
@@ -3350,41 +3506,47 @@ class AdminCreateUserPayload(BaseModel):
     password: str
     role: str
 
+
 class AdminUserUpdatePayload(BaseModel):
     name: str
     empcode: str
     role: str
     password: Optional[str] = None  
 
+
 @app.get("/api/admin/users")
 def admin_get_all_users(db: Session = Depends(get_db)):
     users = db.query(models.User).order_by(models.User.role.asc(), models.User.name.asc()).all()
     return [{"id": u.id, "empcode": u.empcode, "name": u.name, "email": u.email, "role": u.role, "is_active": getattr(u, 'is_active', True)} for u in users]
 
+
 @app.post("/api/admin/users", status_code=201)
 def admin_create_user(payload: AdminCreateUserPayload, db: Session = Depends(get_db)):
-    if db.query(models.User).filter(models.User.email == payload.email).first():
+    clean_email = payload.email.strip().lower()
+    if db.query(models.User).filter(models.User.email.ilike(clean_email)).first():
         raise HTTPException(status_code=400, detail="Email already registered.")
     
-    if db.query(models.User).filter(models.User.empcode == payload.empcode).first():
+    if db.query(models.User).filter(models.User.empcode == payload.empcode.strip()).first():
         raise HTTPException(status_code=400, detail=f"Employee Code {payload.empcode} is already in use!")
     
     new_user = models.User(
-        empcode=payload.empcode,
-        name=payload.name, 
-        email=payload.email, 
-        password_hash=payload.password, 
+        empcode=payload.empcode.strip(),
+        name=payload.name.strip(), 
+        email=clean_email, 
+        password_hash=hash_password_bcrypt(payload.password.strip()), 
         role=payload.role, 
         is_active=True
     )
     db.add(new_user)
     db.commit()
-    return {"message": f"User {payload.name} created successfully with code {payload.empcode}."}
+    return {"message": f"User {payload.name} created securely with encrypted credentials."}
+
 
 @app.put("/api/admin/users/{email}")
 def admin_update_user_profile(email: str, payload: AdminUserUpdatePayload, db: Session = Depends(get_db)):
     user = db.query(models.User).filter(models.User.email == email).first()
-    if not user: raise HTTPException(status_code=404, detail="Target user not found.")
+    if not user:
+        raise HTTPException(status_code=404, detail="Target user not found.")
     
     if payload.empcode != user.empcode:
         if db.query(models.User).filter(models.User.empcode == payload.empcode).first():
@@ -3394,7 +3556,7 @@ def admin_update_user_profile(email: str, payload: AdminUserUpdatePayload, db: S
     user.empcode = payload.empcode
     user.role = payload.role
     if payload.password and payload.password.strip():
-        user.password_hash = payload.password.strip()
+        user.password_hash = hash_password_bcrypt(payload.password.strip())
     db.commit()
     return {"message": f"Profile for {user.name} successfully updated."}
 
