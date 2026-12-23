@@ -177,6 +177,7 @@ def ensure_system_schema():
         exp_table = getattr(models.ExpenseClaim, "__tablename__", "expense_claims")
         quote_table = getattr(models.Quotation, "__tablename__", "quotations")
         po_table = getattr(models.PurchaseOrder, "__tablename__", "purchase_orders")
+        user_table = getattr(models.User, "__tablename__", "users")
         ddl_statements = [
             f"ALTER TABLE {ticket_table} ADD COLUMN IF NOT EXISTS origin_source VARCHAR(100) DEFAULT 'Site Coordinator'",
             f"ALTER TABLE {ticket_table} ADD COLUMN IF NOT EXISTS created_by_name VARCHAR(255)",
@@ -204,6 +205,13 @@ def ensure_system_schema():
             f"ALTER TABLE {po_table} ADD COLUMN IF NOT EXISTS balance_pm_status VARCHAR(50) DEFAULT 'NONE'",
             f"ALTER TABLE {po_table} ADD COLUMN IF NOT EXISTS balance_invoice_url TEXT",
             f"ALTER TABLE {po_table} ADD COLUMN IF NOT EXISTS balance_remarks TEXT",
+            f"ALTER TABLE {po_table} ADD COLUMN IF NOT EXISTS pi_uploaded_by VARCHAR(255)",
+            f"ALTER TABLE {po_table} ADD COLUMN IF NOT EXISTS pi_uploaded_role VARCHAR(100)",
+            f"ALTER TABLE {po_table} ADD COLUMN IF NOT EXISTS tax_invoice_uploaded_by VARCHAR(255)",
+            f"ALTER TABLE {po_table} ADD COLUMN IF NOT EXISTS tax_invoice_uploaded_role VARCHAR(100)",
+            f"ALTER TABLE {user_table} ADD COLUMN IF NOT EXISTS phone VARCHAR(30)",
+            f"ALTER TABLE {user_table} ADD COLUMN IF NOT EXISTS branch VARCHAR(120)",
+            f"ALTER TABLE {user_table} ADD COLUMN IF NOT EXISTS profile_photo_url TEXT",
             """
             CREATE TABLE IF NOT EXISTS system_notifications (
                 id SERIAL PRIMARY KEY,
@@ -549,7 +557,8 @@ def get_po_extended_meta(db: Session, po_number: str) -> dict:
         row = db.execute(
             text(
                 f"SELECT arc_id, arc_number, advance_percentage, balance_due_days, "
-                f"balance_due_date, balance_pm_status, balance_invoice_url, balance_remarks "
+                f"balance_due_date, balance_pm_status, balance_invoice_url, balance_remarks, "
+                f"pi_uploaded_by, pi_uploaded_role, tax_invoice_uploaded_by, tax_invoice_uploaded_role "
                 f"FROM {po_table} WHERE po_number = :pno"
             ),
             {"pno": po_number}
@@ -558,8 +567,7 @@ def get_po_extended_meta(db: Session, po_number: str) -> dict:
     except Exception:
         db.rollback()
         return {}
-
-# Helper to resolve project_name & PM info even for older ExpenseClaim rows
+    
 def resolve_expense_metadata(db: Session, claim):
     p_code = getattr(claim, "project_code", "") or ""
     p_name = getattr(claim, "project_name", None)
@@ -641,6 +649,7 @@ class CreateRequisitionPayload(BaseModel):
     assigned_project_manager_id: Optional[Union[int, str]] = None 
     items: List[RequisitionRowItem]
     is_manager_direct_route: Optional[bool] = False
+    is_direct_purchase: Optional[bool] = False
     origin_source: Optional[str] = None
     created_by_name: Optional[str] = None
     created_by_role: Optional[str] = None
@@ -710,9 +719,10 @@ class DualApprovalPayload(BaseModel):
     items: Optional[List[UpdateRequisitionItem]] = None 
 
 class QuotationRowItem(BaseModel):
-    item_index: int
+    item_index: Optional[int] = None
     vendor_name: str
-    total_amount: float
+    total_amount: Optional[float] = None
+    total_price: Optional[float] = None
     product_description: Optional[str] = None
     make_brand: Optional[str] = None
     quantity: Optional[int] = None
@@ -720,12 +730,14 @@ class QuotationRowItem(BaseModel):
     gst_percentage: Optional[float] = None
     freight_charges: Optional[float] = None
     time_of_delivery: Optional[str] = None
+    delivery_timeline: Optional[str] = None
     payment_terms: Optional[str] = None
     advance_percentage: Optional[float] = 0.0
     balance_due_days: Optional[int] = 0
     contract_start_date: Optional[date] = None
     contract_end_date: Optional[date] = None
     file_url: Optional[str] = None
+    document_url: Optional[str] = None
     special_terms: Optional[str] = None
     quality_remarks: Optional[str] = None
     vendor_address: Optional[str] = None
@@ -747,7 +759,9 @@ class QuotationRowItem(BaseModel):
 
 class SubmitQuotationsPayload(BaseModel):
     quotations: List[QuotationRowItem]
-    items: Optional[List[UpdateRequisitionItem]] = None 
+    items: Optional[List[UpdateRequisitionItem]] = None
+    submitted_by_name: Optional[str] = "Procurement Desk Officer"
+    submitted_by_role: Optional[str] = "Purchase Executive"
 
 class FinanceApprovalPayload(BaseModel):
     user_name: str
@@ -782,54 +796,71 @@ def get_dynamic_material_types(db: Session = Depends(get_db)):
 # -------------------------------------------------------------------
 @app.get("/api/projects", response_model=List[dict])
 def get_registered_projects(include_closed: bool = False, db: Session = Depends(get_db)):
-    """Fetch distinct existing project codes, names, closure state, and last assigned PM for auto-fill."""
+    """Fetch distinct existing project codes, names, closure state, and assigned PMs for auto-fill & PM filtering."""
     closure_map = get_project_closure_map(db)
-
     tickets = db.query(
         models.MaterialTicket.project_code,
         models.MaterialTicket.project_name,
         models.MaterialTicket.assigned_project_manager_id
     ).order_by(models.MaterialTicket.id.desc()).all()
-    
+
     proj_map = {}
     for code, name, pm_id in tickets:
         if code and name:
             norm = code.strip().upper()
+            c_row = closure_map.get(norm, {})
+            c_status = c_row.get("status") or "Active"
+            is_closed = c_status == "PROJECT CLOSED"
+            if not include_closed and is_closed:
+                continue
             if norm not in proj_map:
+                proj_map[norm] = {
+                    "project_code": code.strip(),
+                    "project_name": name.strip(),
+                    "default_pm_id": pm_id,
+                    "pm_ids": [pm_id] if pm_id else [],
+                    "closure_status": c_status,
+                    "is_closed": is_closed
+                }
+            else:
+                if not proj_map[norm]["default_pm_id"] and pm_id:
+                    proj_map[norm]["default_pm_id"] = pm_id
+                if pm_id and pm_id not in proj_map[norm]["pm_ids"]:
+                    proj_map[norm]["pm_ids"].append(pm_id)
+
+    try:
+        exp_table = getattr(models.ExpenseClaim, "__tablename__", "expense_claims")
+        exp_rows = db.execute(
+            text(f"SELECT project_code, project_name, assigned_pm_id FROM {exp_table}")
+        ).mappings().all()
+        for r in exp_rows:
+            code = r.get("project_code")
+            name = r.get("project_name")
+            pm_id = r.get("assigned_pm_id")
+            if code and name:
+                norm = str(code).strip().upper()
                 c_row = closure_map.get(norm, {})
                 c_status = c_row.get("status") or "Active"
                 is_closed = c_status == "PROJECT CLOSED"
                 if not include_closed and is_closed:
                     continue
-                proj_map[norm] = {
-                    "project_code": code.strip(),
-                    "project_name": name.strip(),
-                    "default_pm_id": pm_id,
-                    "closure_status": c_status,
-                    "is_closed": is_closed
-                }
-
-    if hasattr(models.ExpenseClaim, "project_name"):
-        exp_projects = db.query(
-            models.ExpenseClaim.project_code,
-            models.ExpenseClaim.project_name
-        ).distinct().all()
-        for code, name in exp_projects:
-            if code and name:
-                norm = code.strip().upper()
                 if norm not in proj_map:
-                    c_row = closure_map.get(norm, {})
-                    c_status = c_row.get("status") or "Active"
-                    is_closed = c_status == "PROJECT CLOSED"
-                    if not include_closed and is_closed:
-                        continue
                     proj_map[norm] = {
-                        "project_code": code.strip(),
-                        "project_name": name.strip(),
-                        "default_pm_id": None,
+                        "project_code": str(code).strip(),
+                        "project_name": str(name).strip(),
+                        "default_pm_id": pm_id,
+                        "pm_ids": [pm_id] if pm_id else [],
                         "closure_status": c_status,
                         "is_closed": is_closed
                     }
+                else:
+                    if not proj_map[norm]["default_pm_id"] and pm_id:
+                        proj_map[norm]["default_pm_id"] = pm_id
+                    if pm_id and pm_id not in proj_map[norm]["pm_ids"]:
+                        proj_map[norm]["pm_ids"].append(pm_id)
+    except Exception:
+        db.rollback()
+
     return list(proj_map.values())
 # -------------------------------------------------------------------
 # STAGE 1: SITE COORDINATOR & PURCHASE DIRECT ENTRY GATEWAY
@@ -840,9 +871,7 @@ def raise_material_requisition(
     background_tasks: BackgroundTasks, 
     db: Session = Depends(get_db)
 ):
-    # 🎯 UPDATE #5 HARD-STOP: Block new material/lease requests on closed projects
     assert_project_is_open(db, payload.project_code)
-
     ticket_number = f"REQ-2026-{random.randint(100000, 999999)}"
     
     site_mgr_id = int(payload.assigned_site_manager_id) if payload.assigned_site_manager_id not in [None, "", "null"] else None
@@ -854,10 +883,12 @@ def raise_material_requisition(
         origin_label = payload.origin_source
     elif payload.is_manager_direct_route:
         origin_label = "Purchase Direct" if c_role == "Purchase Executive" else "Manager Direct"
+    elif payload.is_direct_purchase:
+        origin_label = "Branch Quote Direct"
     else:
         origin_label = "Site Coordinator"
     
-    if payload.is_manager_direct_route:
+    if payload.is_manager_direct_route or payload.is_direct_purchase:
         initial_status = "Pending Sourcing"
     else:
         initial_status = "Vetting Active" if site_mgr_id else "Pending PM Vetting"
@@ -895,6 +926,8 @@ def raise_material_requisition(
         
     if payload.is_manager_direct_route:
         remarks_text = f"{origin_label} Request initiated by {c_name} ({c_role}). Routed directly to Purchasing Desk."
+    elif payload.is_direct_purchase:
+        remarks_text = f"Ticket raised by {c_name} ({c_role}) with local branch vendor quotation(s) attached."
     else:
         remarks_text = f"Material Sheet uploaded by {c_name}. Routed to {'Site Manager' if site_mgr_id else 'Project Manager'}."
         
@@ -906,7 +939,6 @@ def raise_material_requisition(
     )
     db.add(history)
     db.commit()
-
     try:
         ticket_table = getattr(models.MaterialTicket, "__tablename__", "material_tickets")
         db.execute(
@@ -920,7 +952,7 @@ def raise_material_requisition(
     except Exception:
         db.rollback()
     
-    target_user_id = (site_mgr_id or proj_mgr_id) if not payload.is_manager_direct_route else None
+    target_user_id = (site_mgr_id or proj_mgr_id) if not (payload.is_manager_direct_route or payload.is_direct_purchase) else None
     
     if target_user_id:
         target_user = db.query(models.User).filter(models.User.id == target_user_id).first()
@@ -936,7 +968,6 @@ def raise_material_requisition(
             )
     
     return {"ticket_number": ticket_number, "status": initial_status, "origin_source": origin_label}
-
 
 @app.post("/api/requisitions/purchase-direct", status_code=201)
 def raise_purchase_direct_ticket(
@@ -1293,6 +1324,33 @@ def dual_sign_approve(
 # -------------------------------------------------------------------
 # STAGE 3: PURCHASING DESK QUOTATION ATTACHMENT
 # -------------------------------------------------------------------
+@app.post("/api/upload-quote")
+async def upload_coordinator_quote_document(file: UploadFile = File(...)):
+    ext = os.path.splitext(file.filename)[1].lower()
+    if ext not in [".pdf", ".doc", ".docx", ".png", ".jpg", ".jpeg"]:
+        raise HTTPException(status_code=400, detail="Unsupported format. Only PDF, Word, and Images are allowed.")
+
+    timestamp = get_ist_time().strftime("%Y%m%d_%H%M%S")
+    public_id = f"BRANCH_QUOTE_{timestamp}_{random.randint(1000, 9999)}"
+    try:
+        upload_res = cloudinary.uploader.upload(
+            file.file,
+            public_id=public_id,
+            folder="aarvi_quotations",
+            resource_type="auto"
+        )
+        secure_url = upload_res.get("secure_url")
+        return {
+            "url": secure_url,
+            "file_url": secure_url,
+            "document_url": secure_url,
+            "secure_url": secure_url
+        }
+    except Exception as e:
+        logger.error(f"Cloudinary Branch Quotation Upload Failed: {str(e)}")
+        raise HTTPException(status_code=500, detail="Failed to upload quotation document to cloud storage.")
+
+
 @app.post("/api/upload/quotation")
 async def upload_quotation_document(
     ticket_number: str,
@@ -1319,15 +1377,18 @@ async def upload_quotation_document(
         logger.error(f"Cloudinary Quotation Upload Failed: {str(e)}")
         raise HTTPException(status_code=500, detail="Failed to upload quotation document to cloud storage.")
 
+
 @app.post("/api/requisitions/{ticket_number}/quotations")
 def attach_vendor_quotations(
-    ticket_number: str, 
+    ticket_number: str,
+    request: Request,
     payload: SubmitQuotationsPayload, 
     background_tasks: BackgroundTasks,
     db: Session = Depends(get_db)
 ):
     ticket = db.query(models.MaterialTicket).filter(models.MaterialTicket.ticket_number == ticket_number).first()
-    if not ticket: raise HTTPException(status_code=404, detail="Active requisition sheet not found.")
+    if not ticket:
+        raise HTTPException(status_code=404, detail="Active requisition sheet not found.")
         
     if payload.items:
         for row in payload.items:
@@ -1338,64 +1399,130 @@ def attach_vendor_quotations(
                 "item_type": row.item_type,
                 "quantity": row.quantity
             })
-        
+
+    ticket_items = db.query(models.TicketItem).filter(
+        models.TicketItem.ticket_number == ticket_number
+    ).order_by(models.TicketItem.item_index.asc()).all()
+    total_ticket_qty = max(1, sum(int(ti.quantity or 1) for ti in ticket_items))
+
+    jwt_user = getattr(request.state, "user", {}) or {}
+    submitter_name = payload.submitted_by_name or jwt_user.get("name") or "Procurement Desk Officer"
+    submitter_role = payload.submitted_by_role or jwt_user.get("role") or "Purchase Executive"
+    if submitter_name == "Procurement Desk Officer" and jwt_user.get("name"):
+        submitter_name = jwt_user["name"]
+        submitter_role = jwt_user.get("role") or submitter_role
+
     highest_landed_total = 0.0
     any_unit_price_exceeds_2_5l = False 
     created_quotes = []
     
     for quote in payload.quotations:
+        resolved_total = float(
+            quote.total_amount if quote.total_amount is not None else (quote.total_price or 0.0)
+        )
+        resolved_delivery = quote.time_of_delivery or quote.delivery_timeline or "Standard Delivery"
+        resolved_file = quote.file_url or quote.document_url or "No attachment provided"
+
         adv_pct, bal_days = extract_milestone_terms(
             quote.payment_terms,
             quote.advance_percentage or 0.0,
             quote.balance_due_days or 0
         )
 
-        db_quote = models.Quotation(
-            ticket_number=ticket_number,
-            item_index=quote.item_index,
-            vendor_name=quote.vendor_name,
-            total_amount=quote.total_amount,
-            product_description=quote.product_description,
-            make_brand=quote.make_brand,
-            quantity=quote.quantity,
-            unit_price=quote.unit_price,
-            gst_percentage=quote.gst_percentage,
-            freight_charges=quote.freight_charges,
-            time_of_delivery=quote.time_of_delivery,
-            payment_terms=quote.payment_terms,
-            contract_start_date=quote.contract_start_date,
-            contract_end_date=quote.contract_end_date,
-            file_url=getattr(quote, "file_url", "No attachment provided"),
-            special_terms=quote.special_terms,
-            quality_remarks=quote.quality_remarks,
-            vendor_address=quote.vendor_address,
-            vendor_contact=quote.vendor_contact,
-            vendor_email=quote.vendor_email,
-            delivery_address=quote.delivery_address,
-            site_contact_person=quote.site_contact_person,
-            site_contact_phone=quote.site_contact_phone,
-            base_total_value=quote.base_total_value,
-            net_amount_payable=quote.net_amount_payable,
-            is_recurring=quote.is_recurring,
-            recurring_type=quote.recurring_type,
-            billing_cycle=quote.billing_cycle,
-            contract_tenure_months=quote.contract_tenure_months,
-            monthly_rate=quote.monthly_rate,
-            approved_spending_cap=quote.approved_spending_cap,
-            security_deposit_amount=getattr(quote, 'security_deposit_amount', 0.0),
-            billing_trigger_date=getattr(quote, 'billing_trigger_date', 5)
-        )
-        if hasattr(db_quote, "advance_percentage"):
-            db_quote.advance_percentage = adv_pct
-        if hasattr(db_quote, "balance_due_days"):
-            db_quote.balance_due_days = bal_days
+        # Case A: Per-item quotation from PurchaseExecutiveDashboard (item_index is present)
+        if quote.item_index is not None:
+            db_quote = models.Quotation(
+                ticket_number=ticket_number,
+                item_index=quote.item_index,
+                vendor_name=quote.vendor_name,
+                total_amount=resolved_total,
+                product_description=quote.product_description,
+                make_brand=quote.make_brand,
+                quantity=quote.quantity,
+                unit_price=quote.unit_price,
+                gst_percentage=quote.gst_percentage,
+                freight_charges=quote.freight_charges,
+                time_of_delivery=resolved_delivery,
+                payment_terms=quote.payment_terms,
+                contract_start_date=quote.contract_start_date,
+                contract_end_date=quote.contract_end_date,
+                file_url=resolved_file,
+                special_terms=quote.special_terms,
+                quality_remarks=quote.quality_remarks,
+                vendor_address=quote.vendor_address,
+                vendor_contact=quote.vendor_contact,
+                vendor_email=quote.vendor_email,
+                delivery_address=quote.delivery_address,
+                site_contact_person=quote.site_contact_person,
+                site_contact_phone=quote.site_contact_phone,
+                base_total_value=quote.base_total_value if quote.base_total_value else resolved_total,
+                net_amount_payable=quote.net_amount_payable if quote.net_amount_payable else resolved_total,
+                is_recurring=quote.is_recurring,
+                recurring_type=quote.recurring_type,
+                billing_cycle=quote.billing_cycle,
+                contract_tenure_months=quote.contract_tenure_months,
+                monthly_rate=quote.monthly_rate,
+                approved_spending_cap=quote.approved_spending_cap,
+                security_deposit_amount=getattr(quote, 'security_deposit_amount', 0.0),
+                billing_trigger_date=getattr(quote, 'billing_trigger_date', 5)
+            )
+            if hasattr(db_quote, "advance_percentage"):
+                db_quote.advance_percentage = adv_pct
+            if hasattr(db_quote, "balance_due_days"):
+                db_quote.balance_due_days = bal_days
+            db.add(db_quote)
+            created_quotes.append((db_quote, adv_pct, bal_days))
 
-        db.add(db_quote)
-        created_quotes.append((db_quote, adv_pct, bal_days))
-        
-        single_unit_price = float(quote.unit_price or 0.0)
-        if single_unit_price > 250000:
-            any_unit_price_exceeds_2_5l = True
+            single_unit_price = float(quote.unit_price or 0.0)
+            if single_unit_price > 250000:
+                any_unit_price_exceeds_2_5l = True
+
+        # Case B: Consolidated ticket quotation from SiteCoordinatorDashboard (item_index is None)
+        else:
+            raw_unit = float(quote.unit_price or 0.0)
+            # If unit_price defaulted to total_price on a multi-unit order, compute true per-unit price
+            if total_ticket_qty > 1 and abs(raw_unit - resolved_total) < 0.01:
+                effective_highest_unit = round(resolved_total / total_ticket_qty, 2)
+            else:
+                effective_highest_unit = raw_unit if raw_unit > 0 else resolved_total
+
+            if effective_highest_unit > 250000:
+                any_unit_price_exceeds_2_5l = True
+
+            target_items = ticket_items if ticket_items else [None]
+            for pos, ti in enumerate(target_items):
+                row_idx = ti.item_index if ti else 1
+                row_qty = int(ti.quantity or 1) if ti else 1
+                is_primary_row = (pos == 0)
+                row_amt = resolved_total if is_primary_row else 0.0
+                row_unit = round(row_amt / max(1, row_qty), 2) if is_primary_row else 0.0
+
+                db_quote = models.Quotation(
+                    ticket_number=ticket_number,
+                    item_index=row_idx,
+                    vendor_name=quote.vendor_name,
+                    total_amount=row_amt,
+                    product_description=ti.product_description if ti else (quote.product_description or "Site Material Package"),
+                    make_brand=ti.make_brand if ti else quote.make_brand,
+                    quantity=row_qty,
+                    unit_price=row_unit,
+                    gst_percentage=quote.gst_percentage or 0.0,
+                    freight_charges=quote.freight_charges or 0.0,
+                    time_of_delivery=resolved_delivery,
+                    payment_terms=quote.payment_terms,
+                    file_url=resolved_file,
+                    special_terms=quote.special_terms or ("" if is_primary_row else "Bundled in consolidated vendor quotation (Item #1)"),
+                    base_total_value=row_amt,
+                    net_amount_payable=row_amt,
+                    is_recurring=False
+                )
+                if hasattr(db_quote, "advance_percentage"):
+                    db_quote.advance_percentage = adv_pct
+                if hasattr(db_quote, "balance_due_days"):
+                    db_quote.balance_due_days = bal_days
+                db.add(db_quote)
+                created_quotes.append((db_quote, adv_pct, bal_days))
+
         if quote.vendor_name:
             clean_name = quote.vendor_name.strip()
             existing_vendor = db.query(models.Vendor).filter(models.Vendor.name == clean_name).first()
@@ -1409,15 +1536,15 @@ def attach_vendor_quotations(
                 )
                 db.add(new_vendor)
         
-        if quote.total_amount > highest_landed_total:
-            highest_landed_total = quote.total_amount
+        if resolved_total > highest_landed_total:
+            highest_landed_total = resolved_total
             
     exceeds_10l_total = highest_landed_total > 1000000
     requires_director_review = exceeds_10l_total or any_unit_price_exceeds_2_5l
     
     if not requires_director_review:
         ticket.status = "Pending Project Manager"
-        routing_msg = f"Order matrix value (Highest Total: ₹{highest_landed_total:,.2f}) routed directly to Project Manager for mandatory clearance."
+        routing_msg = f"[Submitted by {submitter_name} ({submitter_role})] Order matrix value (Highest Total: ₹{highest_landed_total:,.2f}) routed directly to Project Manager for mandatory clearance."
         
         target_pm = db.query(models.User).filter(models.User.id == ticket.assigned_project_manager_id).first()
         if target_pm and target_pm.email:
@@ -1430,7 +1557,6 @@ def attach_vendor_quotations(
                 project_name=ticket.project_name,
                 status=ticket.status
             )
-            
     else: 
         ticket.status = "Pending Director"
         reasons = []
@@ -1439,7 +1565,7 @@ def attach_vendor_quotations(
         if any_unit_price_exceeds_2_5l:
             reasons.append("One or more items have an individual Unit Price exceeding ₹2.5L")
             
-        routing_msg = f"High-value corporate order routed to Executive Director Board ({', '.join(reasons)})."
+        routing_msg = f"[Submitted by {submitter_name} ({submitter_role})] High-value corporate order routed to Executive Director Board ({', '.join(reasons)})."
         
         directors = db.query(models.User).filter(models.User.role == "Director", models.User.is_active == True).all()
         for director in directors:
@@ -1456,12 +1582,11 @@ def attach_vendor_quotations(
                 
     db.add(models.TicketHistory(
         ticket_number=ticket_number,
-        user_name="Procurement Desk Officer",
+        user_name=submitter_name,
         action_taken="Quotations Processed",
         remarks=routing_msg
     ))
     db.commit()
-
     try:
         quote_table = getattr(models.Quotation, "__tablename__", "quotations")
         for q_obj, adv_pct, bal_days in created_quotes:
@@ -1473,9 +1598,7 @@ def attach_vendor_quotations(
         db.commit()
     except Exception:
         db.rollback()
-
     return {"ticket_number": ticket_number, "status": ticket.status}
-
 # =====================================================================
 # 🎯 UPDATE #2A: ANNUAL RATE CONTRACTS (ARC VAULT & OPTION A DRAWDOWN)
 # =====================================================================
@@ -2291,6 +2414,7 @@ def get_ticket_vendor_quotations(ticket_number: str, db: Session = Depends(get_d
             "delivery_address": q.delivery_address,
             "site_contact_person": q.site_contact_person,
             "site_contact_phone": q.site_contact_phone,
+            "file_url": q.file_url,
             "base_total_value": float(q.base_total_value or 0),
             "net_amount_payable": float(q.net_amount_payable or 0)
         } for q in quotes
@@ -2770,6 +2894,8 @@ def get_finalized_purchase_orders(
     
     if user_role == "Project Manager" and user_id:
         query = query.filter(models.MaterialTicket.assigned_project_manager_id == user_id)
+    elif user_role == "Site Coordinator" and user_id:
+        query = query.filter(models.MaterialTicket.coordinator_id == user_id)
         
     orders = query.order_by(models.PurchaseOrder.generated_at.desc()).all()
     
@@ -2810,13 +2936,13 @@ def get_finalized_purchase_orders(
             models.TicketHistory.remarks.contains("Site Manager")
         ).order_by(models.TicketHistory.timestamp.desc()).first()
         site_manager = sm_log.user_name if sm_log else "Pending / N/A"
-
         ext_meta = get_po_extended_meta(db, po_obj.po_number)
         
         response.append({
             "po_number": po_obj.po_number,
             "arc_number": ext_meta.get("arc_number") or "",
             "ticket_number": po_obj.ticket_number,
+            "coordinator_id": ticket_obj.coordinator_id,
             "origin_source": orig_meta["origin_source"],
             "created_by_name": orig_meta["created_by_name"],
             "generated_at": po_obj.generated_at.strftime('%d-%b-%Y %I:%M %p') if po_obj.generated_at else "N/A",
@@ -2850,9 +2976,13 @@ def get_finalized_purchase_orders(
             "invoice_remark": getattr(po_obj, 'invoice_remark', '') or '',
             "invoice_duration": getattr(po_obj, 'invoice_duration', '') or '',
             "proforma_invoice_url": getattr(po_obj, 'proforma_invoice_url', None),
+            "pi_uploaded_by": ext_meta.get("pi_uploaded_by") or "",
+            "pi_uploaded_role": ext_meta.get("pi_uploaded_role") or "",
             "tax_invoice_no": getattr(po_obj, 'tax_invoice_no', '') or '',
             "tax_invoice_date": getattr(po_obj, 'tax_invoice_date', '') or '',
             "tax_invoice_url": getattr(po_obj, 'tax_invoice_url', None),
+            "tax_invoice_uploaded_by": ext_meta.get("tax_invoice_uploaded_by") or "",
+            "tax_invoice_uploaded_role": ext_meta.get("tax_invoice_uploaded_role") or "",
             "utr_no": getattr(po_obj, 'utr_no', '') or '',
             "payment_date": getattr(po_obj, 'payment_date', '') or '',
             "payment_remark": getattr(po_obj, 'payment_remark', '') or '',
@@ -2870,7 +3000,6 @@ def get_finalized_purchase_orders(
         })
         
     return response
-
 # =====================================================================
 # 🎯 UPDATE #2B: MILESTONE DUE ALERTS (5-DAY POPUP) & PM BALANCE GATE
 # =====================================================================
@@ -3083,7 +3212,8 @@ def update_po_billing_date(po_number: str, payload: UpdateBillingDatePayload, db
 
 @app.put("/api/purchase-orders/{po_number}/invoice")
 async def update_po_invoice_details(
-    po_number: str, 
+    po_number: str,
+    request: Request,
     invoice_no: str = Form(""),
     invoice_date: str = Form(""),
     invoice_remark: str = Form(""),
@@ -3095,12 +3225,15 @@ async def update_po_invoice_details(
     po = db.query(models.PurchaseOrder).filter(models.PurchaseOrder.po_number == po_number).first()
     if not po:
         raise HTTPException(status_code=404, detail="Purchase Order entity not found.")
-    
+
+    jwt_user = getattr(request.state, "user", {}) or {}
+    uploader_name = jwt_user.get("name") or "Purchase Executive"
+    uploader_role = jwt_user.get("role") or "Purchase Executive"
+
     po.invoice_no = invoice_no
     po.invoice_date = invoice_date
     po.invoice_remark = invoice_remark
     po.invoice_duration = invoice_duration
-
     adv_pct, bal_days = extract_milestone_terms(invoice_duration)
     if adv_pct > 0 or bal_days > 0:
         try:
@@ -3129,19 +3262,30 @@ async def update_po_invoice_details(
                 resource_type="auto"
             )
             po.proforma_invoice_url = upload_result.get("secure_url")
-            
         except Exception as e:
             logger.error(f"Cloudinary Upload Failed: {str(e)}")
             raise HTTPException(status_code=500, detail="Failed to upload document to cloud storage.")
+
+        try:
+            po_table = getattr(models.PurchaseOrder, "__tablename__", "purchase_orders")
+            db.execute(
+                text(
+                    f"UPDATE {po_table} SET pi_uploaded_by = :uby, pi_uploaded_role = :urole "
+                    f"WHERE po_number = :pno"
+                ),
+                {"uby": uploader_name, "urole": uploader_role, "pno": po_number}
+            )
+        except Exception:
+            db.rollback()
         
         ticket = db.query(models.MaterialTicket).filter(models.MaterialTicket.ticket_number == po.ticket_number).first()
         if ticket:
             ticket.status = "PI Pending PM Approval"
             db.add(models.TicketHistory(
                 ticket_number=ticket.ticket_number,
-                user_name="Purchase Executive",
+                user_name=uploader_name,
                 action_taken="Proforma Invoice Uploaded",
-                remarks=f"Vendor PI {invoice_no} securely uploaded to cloud and routed to Project Manager for financial clearance."
+                remarks=f"Vendor PI {invoice_no} uploaded by {uploader_name} ({uploader_role}) and routed to Project Manager for financial clearance."
             ))
             pm = db.query(models.User).filter(models.User.id == ticket.assigned_project_manager_id).first()
             if pm and pm.email:
@@ -3156,10 +3300,19 @@ async def update_po_invoice_details(
                 )
     
     db.commit()
-    return {"message": "Invoice logging verified, stored in cloud, and saved successfully."}
+    return {
+        "message": "Invoice logging verified, stored in cloud, and saved successfully.",
+        "pi_uploaded_by": uploader_name,
+        "pi_uploaded_role": uploader_role
+    }
+
 
 @app.delete("/api/purchase-orders/{po_number}/invoice-file")
-def delete_po_invoice_file(po_number: str, db: Session = Depends(get_db)):
+def delete_po_invoice_file(po_number: str, request: Request, db: Session = Depends(get_db)):
+    jwt_role = (getattr(request.state, "user", {}) or {}).get("role", "")
+    if jwt_role and jwt_role not in ["Purchase Executive", "Admin"]:
+        raise HTTPException(status_code=403, detail="Only Purchase Executives can delete invoice attachments.")
+
     po = db.query(models.PurchaseOrder).filter(models.PurchaseOrder.po_number == po_number).first()
     if not po:
         raise HTTPException(status_code=404, detail="Purchase Order entity not found.")
@@ -3172,14 +3325,11 @@ def delete_po_invoice_file(po_number: str, db: Session = Depends(get_db)):
                 parts = path_after_upload.split('/')
                 if parts[0].startswith('v') and parts[0][1:].isdigit():
                     parts = parts[1:]
-                
                 full_path = "/".join(parts)
                 public_id = os.path.splitext(full_path)[0]
-                
                 cloudinary.uploader.destroy(public_id, resource_type="image")
                 cloudinary.uploader.destroy(public_id, resource_type="raw")
                 cloudinary.uploader.destroy(full_path, resource_type="raw")
-                
         except Exception as e:
             logger.error(f"Failed to delete Cloudinary file: {str(e)}")
         po.proforma_invoice_url = None
@@ -3193,14 +3343,20 @@ def delete_po_invoice_file(po_number: str, db: Session = Depends(get_db)):
                 remarks=f"Proforma invoice attachment deleted for PO {po_number}."
             ))
     db.commit()
-    return {"message": "Attachment deleted successfully from Cloudinary and Database."}    
+    return {"message": "Attachment deleted successfully from Cloudinary and Database."}
+
 
 @app.put("/api/purchase-orders/{po_number}/signed-po")
 async def upload_signed_po_document(
-    po_number: str, 
+    po_number: str,
+    request: Request,
     file: UploadFile = File(...),
     db: Session = Depends(get_db)
 ):
+    jwt_role = (getattr(request.state, "user", {}) or {}).get("role", "")
+    if jwt_role and jwt_role not in ["Purchase Executive", "Admin"]:
+        raise HTTPException(status_code=403, detail="Only Purchase Executives are permitted to upload Signed PO documents.")
+
     po = db.query(models.PurchaseOrder).filter(models.PurchaseOrder.po_number == po_number).first()
     if not po:
         raise HTTPException(status_code=404, detail="Purchase Order not found.")
@@ -3227,9 +3383,11 @@ async def upload_signed_po_document(
     db.commit()
     return {"message": "Signed PO uploaded successfully.", "signed_po_url": po.signed_po_url}
 
+
 @app.put("/api/purchase-orders/{po_number}/tax-invoice")
 async def update_po_tax_invoice_details(
-    po_number: str, 
+    po_number: str,
+    request: Request,
     tax_invoice_no: str = Form(""),
     tax_invoice_date: str = Form(""),
     file: Optional[UploadFile] = File(None),
@@ -3238,6 +3396,10 @@ async def update_po_tax_invoice_details(
     po = db.query(models.PurchaseOrder).filter(models.PurchaseOrder.po_number == po_number).first()
     if not po:
         raise HTTPException(status_code=404, detail="Purchase Order entity not found.")
+
+    jwt_user = getattr(request.state, "user", {}) or {}
+    uploader_name = jwt_user.get("name") or "Purchase Executive"
+    uploader_role = jwt_user.get("role") or "Purchase Executive"
     
     po.tax_invoice_no = tax_invoice_no
     po.tax_invoice_date = tax_invoice_date
@@ -3261,19 +3423,35 @@ async def update_po_tax_invoice_details(
         except Exception as e:
             logger.error(f"Cloudinary Upload Failed: {str(e)}")
             raise HTTPException(status_code=500, detail="Failed to upload Tax Invoice to cloud storage.")
+
+        try:
+            po_table = getattr(models.PurchaseOrder, "__tablename__", "purchase_orders")
+            db.execute(
+                text(
+                    f"UPDATE {po_table} SET tax_invoice_uploaded_by = :uby, tax_invoice_uploaded_role = :urole "
+                    f"WHERE po_number = :pno"
+                ),
+                {"uby": uploader_name, "urole": uploader_role, "pno": po_number}
+            )
+        except Exception:
+            db.rollback()
         
         ticket = db.query(models.MaterialTicket).filter(models.MaterialTicket.ticket_number == po.ticket_number).first()
         if ticket:
             db.add(models.TicketHistory(
                 ticket_number=ticket.ticket_number,
-                user_name="Purchase Executive",
+                user_name=uploader_name,
                 action_taken="Tax Invoice Uploaded",
-                remarks=f"Final Tax Invoice {tax_invoice_no} uploaded to cloud repository."
+                remarks=f"Final Tax Invoice {tax_invoice_no} uploaded by {uploader_name} ({uploader_role}) to cloud repository."
             ))
     
     db.commit()
-    return {"message": "Tax Invoice details saved successfully.", "tax_invoice_url": po.tax_invoice_url}
-
+    return {
+        "message": "Tax Invoice details saved successfully.",
+        "tax_invoice_url": po.tax_invoice_url,
+        "tax_invoice_uploaded_by": uploader_name,
+        "tax_invoice_uploaded_role": uploader_role
+    }
 # -------------------------------------------------------------------
 # 🧾 GST PORTAL REFLECTION & CLEARANCE ENDPOINT
 # -------------------------------------------------------------------
@@ -3466,14 +3644,12 @@ def login_user(payload: LoginPayload, request: Request, db: Session = Depends(ge
     clean_email = payload.email.strip().lower()
     attempt_key = f"{client_ip}|{clean_email}"
     now_ts = time.time()
-
     recent_attempts = [ts for ts in LOGIN_ATTEMPTS.get(attempt_key, []) if now_ts - ts < LOCKOUT_WINDOW_SECONDS]
     if len(recent_attempts) >= MAX_LOGIN_ATTEMPTS:
         raise HTTPException(
             status_code=429,
             detail="Too many failed login attempts. Account access from this IP is locked for 15 minutes."
         )
-
     user = db.query(models.User).filter(models.User.email.ilike(clean_email)).first()
     if not user or not verify_and_upgrade_password(db, user, payload.password):
         recent_attempts.append(now_ts)
@@ -3482,9 +3658,20 @@ def login_user(payload: LoginPayload, request: Request, db: Session = Depends(ge
         
     if getattr(user, 'is_active', True) == False:
         raise HTTPException(status_code=403, detail="This account has been disabled by IT.")
-
     LOGIN_ATTEMPTS.pop(attempt_key, None)
     token = create_access_token(user, bool(payload.remember_me))
+
+    extra_profile = {}
+    try:
+        user_table = getattr(models.User, "__tablename__", "users")
+        p_row = db.execute(
+            text(f"SELECT phone, branch, profile_photo_url FROM {user_table} WHERE id = :uid"),
+            {"uid": user.id}
+        ).mappings().first()
+        if p_row:
+            extra_profile = dict(p_row)
+    except Exception:
+        db.rollback()
         
     return {
         "id": user.id,
@@ -3492,10 +3679,149 @@ def login_user(payload: LoginPayload, request: Request, db: Session = Depends(ge
         "email": user.email,
         "role": user.role,
         "empcode": getattr(user, 'empcode', 'N/A'),
+        "phone": extra_profile.get("phone") or "",
+        "branch": extra_profile.get("branch") or "",
+        "profile_photo_url": extra_profile.get("profile_photo_url") or "",
         "access_token": token
     }
 
 
+@app.get("/api/users/{user_id}/profile")
+def get_user_profile(user_id: int, db: Session = Depends(get_db)):
+    user = db.query(models.User).filter(models.User.id == user_id).first()
+    if not user:
+        raise HTTPException(status_code=404, detail="User not found.")
+
+    user_table = getattr(models.User, "__tablename__", "users")
+    extra = {}
+    try:
+        row = db.execute(
+            text(f"SELECT phone, branch, profile_photo_url FROM {user_table} WHERE id = :uid"),
+            {"uid": user_id}
+        ).mappings().first()
+        if row:
+            extra = dict(row)
+    except Exception:
+        db.rollback()
+
+    return {
+        "id": user.id,
+        "name": user.name,
+        "empcode": getattr(user, "empcode", ""),
+        "role": user.role,
+        "email": getattr(user, "email", "") or "",
+        "phone": extra.get("phone") or "",
+        "branch": extra.get("branch") or "",
+        "profile_photo_url": extra.get("profile_photo_url") or "",
+    }
+
+
+@app.put("/api/users/{user_id}/profile")
+async def update_user_profile(
+    user_id: int,
+    request: Request,
+    email: str = Form(""),
+    phone: str = Form(""),
+    branch: str = Form(""),
+    file: Optional[UploadFile] = File(None),
+    db: Session = Depends(get_db)
+):
+    jwt_user = getattr(request.state, "user", {}) or {}
+    jwt_uid = jwt_user.get("sub") or jwt_user.get("id") or jwt_user.get("user_id")
+    jwt_role = jwt_user.get("role") or ""
+
+    if jwt_uid and int(jwt_uid) != int(user_id) and jwt_role != "Admin":
+        raise HTTPException(status_code=403, detail="You can only edit your own profile.")
+
+    user = db.query(models.User).filter(models.User.id == user_id).first()
+    if not user:
+        raise HTTPException(status_code=404, detail="User not found.")
+
+    clean_email = email.strip().lower()
+    clean_phone = phone.strip()
+    clean_branch = branch.strip()
+
+    if clean_email and clean_email != (user.email or "").strip().lower():
+        conflict = db.query(models.User).filter(
+            models.User.email.ilike(clean_email),
+            models.User.id != user_id
+        ).first()
+        if conflict:
+            raise HTTPException(status_code=400, detail="This email address is already registered to another user.")
+        user.email = clean_email
+        db.commit()
+
+    photo_url = None
+    if file:
+        ext = os.path.splitext(file.filename)[1].lower()
+        if ext not in [".png", ".jpg", ".jpeg", ".webp"]:
+            raise HTTPException(status_code=400, detail="Only PNG, JPG, JPEG, or WEBP images are allowed.")
+
+        timestamp = get_ist_time().strftime("%Y%m%d_%H%M%S")
+        public_id = f"PROFILE_{user_id}_{timestamp}"
+        try:
+            upload_res = cloudinary.uploader.upload(
+                file.file,
+                public_id=public_id,
+                folder="aarvi_profiles",
+                resource_type="image"
+            )
+            photo_url = upload_res.get("secure_url")
+        except Exception as e:
+            logger.error(f"Profile photo upload failed: {str(e)}")
+            raise HTTPException(status_code=500, detail="Failed to upload profile photo to cloud storage.")
+
+    user_table = getattr(models.User, "__tablename__", "users")
+    try:
+        if photo_url:
+            db.execute(
+                text(
+                    f"UPDATE {user_table} "
+                    f"SET phone = :ph, branch = :br, profile_photo_url = :purl "
+                    f"WHERE id = :uid"
+                ),
+                {"ph": clean_phone, "br": clean_branch, "purl": photo_url, "uid": user_id}
+            )
+        else:
+            db.execute(
+                text(
+                    f"UPDATE {user_table} "
+                    f"SET phone = :ph, branch = :br "
+                    f"WHERE id = :uid"
+                ),
+                {"ph": clean_phone, "br": clean_branch, "uid": user_id}
+            )
+        db.commit()
+    except Exception as e:
+        db.rollback()
+        logger.error(f"Failed updating user profile fields: {str(e)}")
+        raise HTTPException(status_code=500, detail="Failed to save profile details.")
+
+    final_photo = photo_url
+    if not final_photo:
+        try:
+            row = db.execute(
+                text(f"SELECT profile_photo_url FROM {user_table} WHERE id = :uid"),
+                {"uid": user_id}
+            ).mappings().first()
+            final_photo = (row or {}).get("profile_photo_url") or ""
+        except Exception:
+            db.rollback()
+            final_photo = ""
+
+    return {
+        "message": "Profile updated successfully.",
+        "user": {
+            "id": user.id,
+            "name": user.name,
+            "empcode": getattr(user, "empcode", ""),
+            "role": user.role,
+            "email": user.email or clean_email,
+            "phone": clean_phone,
+            "branch": clean_branch,
+            "profile_photo_url": final_photo,
+        }
+    }
 # -------------------------------------------------------------------
 # 🛡️ IT ADMIN & USER MANAGEMENT LAYER (BCRYPT HASHED)
 # -------------------------------------------------------------------
@@ -3899,6 +4225,7 @@ def get_po_by_ticket(ticket_number: str, db: Session = Depends(get_db)):
         "payment_advice_url": po.payment_advice_url or None,
         "balance_due_date": ext.get("balance_due_date") or "",
         "balance_pm_status": ext.get("balance_pm_status") or "NONE",
+        "pi_uploaded_by": ext.get("pi_uploaded_by") or "", "pi_uploaded_role": ext.get("pi_uploaded_role") or "", "tax_invoice_uploaded_by": ext.get("tax_invoice_uploaded_by") or "", "tax_invoice_uploaded_role": ext.get("tax_invoice_uploaded_role") or "",
         "balance_remarks": ext.get("balance_remarks") or ""
     }
 
@@ -4075,6 +4402,7 @@ def get_pending_disbursement_pos(db: Session = Depends(get_db)):
             "payment_advice_url": getattr(po_obj, 'payment_advice_url', None) if po_obj else None,
             "gst_status": getattr(po_obj, 'gst_status', 'Pending') or 'Pending',
             "is_recurring": is_recurring,
+            "pi_uploaded_by": ext.get("pi_uploaded_by") or "", "pi_uploaded_role": ext.get("pi_uploaded_role") or "", "tax_invoice_uploaded_by": ext.get("tax_invoice_uploaded_by") or "", "tax_invoice_uploaded_role": ext.get("tax_invoice_uploaded_role") or "",
             "security_deposit_amount": float(getattr(primary_quote, 'security_deposit_amount', 0) or 0),
             "monthly_rate": float(getattr(primary_quote, 'monthly_rate', getattr(primary_quote, 'unit_price', 0)) or 0),
             "contract_start_date": str(getattr(primary_quote, 'contract_start_date', '')) if primary_quote and getattr(primary_quote, 'contract_start_date', None) else '',
@@ -5232,18 +5560,38 @@ def get_all_expense_claims_for_ledger(
 ):
     claims = db.query(models.ExpenseClaim).order_by(models.ExpenseClaim.created_at.desc()).all()
     pm_projects = set()
+    coord_projects = set()
+    sub_map = {}
+
     if user_role == "Project Manager" and user_id:
         pm_projects = {
             r[0] for r in db.query(models.MaterialTicket.project_code).filter(
                 models.MaterialTicket.assigned_project_manager_id == user_id
             ).distinct().all() if r[0]
         }
+    elif user_role == "Site Coordinator" and user_id:
+        coord_projects = {
+            r[0] for r in db.query(models.MaterialTicket.project_code).filter(
+                models.MaterialTicket.coordinator_id == user_id
+            ).distinct().all() if r[0]
+        }
+        try:
+            exp_table = getattr(models.ExpenseClaim, "__tablename__", "expense_claims")
+            rows = db.execute(text(f"SELECT id, submitted_by_id FROM {exp_table}")).mappings().all()
+            sub_map = {r["id"]: r.get("submitted_by_id") for r in rows}
+        except Exception:
+            db.rollback()
 
     result = []
     for c in claims:
         sc = serialize_expense_claim(db, c)
         if user_role == "Project Manager" and user_id:
             if sc.get("assigned_pm_id") == user_id or sc.get("project_code") in pm_projects:
+                result.append(sc)
+        elif user_role == "Site Coordinator" and user_id:
+            c_sub_id = getattr(c, "submitted_by_id", None) or sub_map.get(c.id)
+            sc["submitted_by_id"] = c_sub_id
+            if (c_sub_id and int(c_sub_id) == int(user_id)) or (sc.get("project_code") in coord_projects):
                 result.append(sc)
         else:
             result.append(sc)
