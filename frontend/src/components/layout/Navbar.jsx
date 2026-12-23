@@ -37,7 +37,7 @@ export default function Navbar({ toggleSidebar, userSession }) {
     }
   }, [userSession?.id]);
 
-  // 🎯 Polling Engine (Checks on load, every 45 seconds, and when bell opens)
+  // Polling Engine (Checks on load, every 45 seconds, and when bell opens)
   useEffect(() => {
     if (!userSession?.id) return;
     fetchNotifications();
@@ -129,10 +129,8 @@ export default function Navbar({ toggleSidebar, userSession }) {
         </div>
       </div>
 
-      {/* RIGHT AREA: BADGE ALERTS & DYNAMIC PROFILE INDICATORS */}
-      <div className="flex items-center space-x-4">
-        
-        {/* Interactive Notification Dropdown */}
+      {/* RIGHT AREA: NOTIFICATION BELL */}
+      <div className="flex items-center">
         <div className="relative" ref={dropdownRef}>
           <button 
             onClick={() => {
@@ -205,7 +203,6 @@ export default function Navbar({ toggleSidebar, userSession }) {
                               </p>
                             </div>
                           </div>
-
                           {notif.db_id && (
                             <button
                               type="button"
@@ -224,25 +221,6 @@ export default function Navbar({ toggleSidebar, userSession }) {
               </div>
             </div>
           )}
-        </div>
-        
-        <div className="h-6 w-px bg-slate-200 hidden sm:block"></div>
-        
-        <div className="flex items-center space-x-3">
-          <div className="w-9 h-9 rounded-full bg-[#2c2a57] flex items-center justify-center text-white font-bold text-xs shadow-xs uppercase tracking-wider select-none">
-            {userSession?.name 
-              ? userSession.name.split(' ').map(word => word[0]).join('').substring(0, 2) 
-              : 'US'
-            }
-          </div>
-          <div className="hidden sm:block text-left">
-            <p className="text-xs font-bold text-[#2c2a57] leading-tight">
-              {userSession?.name || 'Loading Account...'}
-            </p>
-            <p className="text-[10px] text-[#0b9c54] font-bold mt-0.5 uppercase tracking-wider">
-              {userSession?.role || 'Guest'}
-            </p>
-          </div>
         </div>
       </div>
     </header>
