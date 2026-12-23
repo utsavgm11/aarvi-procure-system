@@ -20,7 +20,7 @@ export default function MasterPOLedgerDesk({ currentUser }) {
   const currentUserName = activeUser?.name || "System User";
   const currentUserRole = activeUser?.role || "";
 
-  // 🎯 3-TAB ARCHITECTURE: 'ledger' | 'employee_claims' | 'renewals'
+  // 3-TAB ARCHITECTURE: 'ledger' | 'employee_claims' | 'renewals'
   const [activeMasterTab, setActiveMasterTab] = useState('ledger'); 
   
   const [ledgerList, setLedgerList] = useState([]);
@@ -35,7 +35,7 @@ export default function MasterPOLedgerDesk({ currentUser }) {
   const [selectedPoForView, setSelectedPoForView] = useState(null);
   const [poItems, setPoItems] = useState([]);
   
-  // 🎯 Modal Preview State
+  // Modal Preview State
   const [previewDoc, setPreviewDoc] = useState(null);
 
   // Store dynamically fetched history logs for expanded rows
@@ -55,14 +55,19 @@ export default function MasterPOLedgerDesk({ currentUser }) {
   const [editingTaxInvoices, setEditingTaxInvoices] = useState({});
   const [editingPOs, setEditingPOs] = useState({});
   
-  // 🎯 Form states for Billing Date Editor
+  // Form states for Billing Date Editor
   const [editingBillingDate, setEditingBillingDate] = useState({});
   const [billingDateForms, setBillingDateForms] = useState({});
 
-  // 🎯 Milestone Balance Packet Request State (Purchase -> PM)
+  // Milestone Balance Packet Request State (Purchase -> PM)
   const [sendingBalancePo, setSendingBalancePo] = useState(null);
   
+  // Feature 4 Role Permissions:
+  // - Signed PO stays strictly locked to Purchase Executive
+  // - PI & Tax Invoice uploads are unlocked for Purchase Executive + Site Coordinator
   const isPurchaseExecutive = currentUserRole === 'Purchase Executive';
+  const isSiteCoordinator = currentUserRole === 'Site Coordinator';
+  const canUploadInvoices = isPurchaseExecutive || isSiteCoordinator;
   const isManagerOrDirector = ['Director', 'Project Manager', 'Admin', 'IT Manager'].includes(currentUserRole);
   
   const canViewAll = [
@@ -114,6 +119,7 @@ export default function MasterPOLedgerDesk({ currentUser }) {
           tax_invoice_date: po.tax_invoice_date || '',
           file: null
         };
+
         initialPoFileForms[po.po_number] = {
           file: null
         };
@@ -202,7 +208,7 @@ export default function MasterPOLedgerDesk({ currentUser }) {
     setPreviewDoc({ url: fullUrl, title });
   };
 
-  // 🎯 Mathematical Offset Engine & Billing Logic for Display
+  // Mathematical Offset Engine & Billing Logic for Display
   const getLeaseMetrics = (po) => {
     if (!po.is_recurring || !po.contract_end_date) return null;
     const end = new Date(po.contract_end_date);
@@ -219,16 +225,20 @@ export default function MasterPOLedgerDesk({ currentUser }) {
   const handleTruncatePO = async (poNumber) => {
     const actualMonthsUsed = prompt("Early Contract Closure.\nHow many total months were actually consumed? (e.g. 4)");
     if (!actualMonthsUsed || isNaN(actualMonthsUsed)) return;
+
     const depositAdjusted = prompt("Security Deposit Recovery.\nEnter amount of deposit being offset/adjusted from final payout: (e.g. 100000)");
     if (!depositAdjusted || isNaN(depositAdjusted)) return;
+
     const remarks = prompt("Provide reasoning for early termination (Required):");
     if (!remarks) return;
+
     if (!window.confirm(`WARNING: You are about to permanently truncate PO ${poNumber} to ${actualMonthsUsed} months and adjust ₹${depositAdjusted} from the final payout. This will close the contract. Proceed?`)) return;
+
     try {
       await axios.put(`${API_BASE_URL}/purchase-orders/${poNumber}/truncate`, {
         user_name: currentUserName,
         remarks: remarks,
-        actual_months_used: parseInt(actualMonthsUsed),
+        actual_months_used: parseInt(actualMonthsUsed, 10),
         deposit_adjusted_amount: parseFloat(depositAdjusted)
       });
       alert(`Success! Contract PO ${poNumber} truncated and unspent funds returned to project ledger.`);
@@ -238,19 +248,21 @@ export default function MasterPOLedgerDesk({ currentUser }) {
     }
   };
 
-  // 🎯 SEND PENDING MILESTONE BALANCE FOR PM APPROVAL DIRECTLY FROM LEDGER
+  // SEND PENDING MILESTONE BALANCE FOR PM APPROVAL DIRECTLY FROM LEDGER
   const handleQuickSendBalanceToPM = async (po) => {
     const note = prompt(
       `Forward pending balance (₹${Math.max(0, (po.grand_total || 0) - (po.disbursed_amount || 0)).toLocaleString('en-IN')}) for ${po.po_number} to Project Manager with full payment history? Add optional remark:`,
       `Pending balance payout under terms (${po.payment_terms}) routed for PM clearance.`
     );
     if (note === null) return;
+
     setSendingBalancePo(po.po_number);
     try {
       const formData = new FormData();
       formData.append('user_name', currentUserName);
       formData.append('invoice_no', po.tax_invoice_no || po.invoice_no || '');
       formData.append('remarks', note);
+
       await axios.post(`${API_BASE_URL}/purchase-orders/${po.po_number}/request-balance-pm-approval`, formData, {
         headers: { 'Content-Type': 'multipart/form-data' }
       });
@@ -263,7 +275,7 @@ export default function MasterPOLedgerDesk({ currentUser }) {
     }
   };
 
-  // 🎯 RENEWAL SUBMISSION
+  // RENEWAL SUBMISSION
   const [renewalForm, setRenewalForm] = useState({});
   const handleRenewSubmit = async (poNumber) => {
     const formState = renewalForm[poNumber];
@@ -271,11 +283,12 @@ export default function MasterPOLedgerDesk({ currentUser }) {
       alert("Please fill all renewal fields.");
       return;
     }
+
     try {
       await axios.put(`${API_BASE_URL}/purchase-orders/${poNumber}/renew`, {
         user_name: currentUserName,
         user_role: currentUserRole || "Manager",
-        additional_months: parseInt(formState.months),
+        additional_months: parseInt(formState.months, 10),
         new_end_date: formState.endDate,
         remarks: formState.remarks
       });
@@ -292,10 +305,10 @@ export default function MasterPOLedgerDesk({ currentUser }) {
     }
   };
 
-  // 🎯 UPDATE BILLING DATE SUBMISSION
+  // UPDATE BILLING DATE SUBMISSION
   const handleBillingDateSubmit = async (poNumber) => {
     try {
-      const newDate = parseInt(billingDateForms[poNumber]);
+      const newDate = parseInt(billingDateForms[poNumber], 10);
       if (!newDate || newDate < 1 || newDate > 28) {
         alert("Valid billing date (1-28) required.");
         return;
@@ -325,6 +338,10 @@ export default function MasterPOLedgerDesk({ currentUser }) {
   };
 
   const handleSaveSignedPo = async (poNumber) => {
+    if (!isPurchaseExecutive) {
+      alert("Only Purchase Executives are permitted to upload Signed PO documents.");
+      return;
+    }
     const formState = poFileForms[poNumber];
     if (!formState?.file) {
       alert("Please select a signed PO file first.");
@@ -374,36 +391,45 @@ export default function MasterPOLedgerDesk({ currentUser }) {
   };
 
   const handleSaveInvoiceDetails = async (poNumber) => {
-    const formState = invoiceForms[poNumber];
+    const formState = invoiceForms[poNumber] || {};
     const formData = new FormData();
-    formData.append('invoice_no', formState.invoice_no);
-    formData.append('invoice_date', formState.invoice_date);
-    formData.append('invoice_duration', formState.payment_terms); 
+    formData.append('invoice_no', formState.invoice_no || '');
+    formData.append('invoice_date', formState.invoice_date || '');
+    formData.append('invoice_duration', formState.payment_terms || ''); 
     formData.append('invoice_remark', ""); 
     
     if (formState.file) formData.append('file', formState.file);
     try {
-      await axios.put(`${API_BASE_URL}/purchase-orders/${poNumber}/invoice`, formData, { headers: { 'Content-Type': 'multipart/form-data'} });
+      await axios.put(`${API_BASE_URL}/purchase-orders/${poNumber}/invoice`, formData, {
+        headers: { 'Content-Type': 'multipart/form-data'}
+      });
       setEditingInvoices(prev => ({ ...prev, [poNumber]: false }));
       fetchLedgerPOs(); 
-    } catch (err) { alert("Failed to save Proforma Invoice details."); }
+    } catch (err) {
+      alert(err.response?.data?.detail || "Failed to save Proforma Invoice details.");
+    }
   };
 
   const handleSaveTaxInvoiceDetails = async (poNumber) => {
-    const formState = taxInvoiceForms[poNumber];
+    const formState = taxInvoiceForms[poNumber] || {};
     const formData = new FormData();
-    formData.append('tax_invoice_no', formState.tax_invoice_no);
-    formData.append('tax_invoice_date', formState.tax_invoice_date);
+    formData.append('tax_invoice_no', formState.tax_invoice_no || '');
+    formData.append('tax_invoice_date', formState.tax_invoice_date || '');
     
     if (formState.file) formData.append('file', formState.file);
     try {
-      await axios.put(`${API_BASE_URL}/purchase-orders/${poNumber}/tax-invoice`, formData, { headers: { 'Content-Type': 'multipart/form-data'} });
+      await axios.put(`${API_BASE_URL}/purchase-orders/${poNumber}/tax-invoice`, formData, {
+        headers: { 'Content-Type': 'multipart/form-data'}
+      });
       setEditingTaxInvoices(prev => ({ ...prev, [poNumber]: false }));
       fetchLedgerPOs(); 
-    } catch (err) { alert("Failed to save Final Tax Invoice."); }
+    } catch (err) {
+      alert(err.response?.data?.detail || "Failed to save Final Tax Invoice.");
+    }
   };
 
   const handleDeleteInvoiceFile = async (poNumber) => {
+    if (!isPurchaseExecutive) return;
     if (!window.confirm("Are you sure you want to permanently delete this attached Proforma Invoice?")) return;
     try {
       await axios.delete(`${API_BASE_URL}/purchase-orders/${poNumber}/invoice-file`);
@@ -437,15 +463,21 @@ export default function MasterPOLedgerDesk({ currentUser }) {
     } catch(e) { return true; }
   };
 
-  // 🎯 FILTERED POs
+  // FILTERED POs (Supports Site Coordinator scoping)
   const filteredLedger = useMemo(() => {
     return ledgerList.filter(po => {
       // 1. Role Based Filtering
       if (!canViewAll) {
-        if (po.pm_id !== currentUserId && po.project_manager !== currentUserName) return false;
+        if (isSiteCoordinator) {
+          // Backend already scopes by coordinator_id; apply client guard only if field is present
+          if (po.coordinator_id && Number(po.coordinator_id) !== Number(currentUserId)) return false;
+        } else {
+          if (po.pm_id !== currentUserId && po.project_manager !== currentUserName) return false;
+        }
       } else {
         if (selectedPMFilter !== 'ALL' && po.project_manager !== selectedPMFilter) return false;
       }
+
       // 2. Dropdown Filters
       if (selectedProjectFilter !== 'ALL' && po.project_code !== selectedProjectFilter) return false;
       if (selectedTimeFilter === '6_MONTHS' && !isWithinLast6Months(po.generated_at)) return false;
@@ -465,14 +497,17 @@ export default function MasterPOLedgerDesk({ currentUser }) {
       
       return true;
     });
-  }, [ledgerList, selectedProjectFilter, selectedTimeFilter, selectedPMFilter, searchQuery, currentUserId, currentUserName, canViewAll]);
+  }, [ledgerList, selectedProjectFilter, selectedTimeFilter, selectedPMFilter, searchQuery, currentUserId, currentUserName, canViewAll, isSiteCoordinator]);
 
-  // 🎯 FILTERED SITE CLAIMS (EMPLOYEE & VENDOR)
+  // FILTERED SITE CLAIMS (EMPLOYEE & VENDOR)
   const filteredClaims = useMemo(() => {
     return employeeClaims.filter(c => {
       if (!canViewAll) {
-        // Backend already scopes PM claims, keep safety check if assigned_pm_id exists
-        if (c.assigned_pm_id && Number(c.assigned_pm_id) !== Number(currentUserId)) return false;
+        if (isSiteCoordinator) {
+          if (c.submitted_by_id && Number(c.submitted_by_id) !== Number(currentUserId)) return false;
+        } else {
+          if (c.assigned_pm_id && Number(c.assigned_pm_id) !== Number(currentUserId)) return false;
+        }
       } else {
         if (selectedPMFilter !== 'ALL' && (c.project_manager_name || '') !== selectedPMFilter) return false;
       }
@@ -497,9 +532,9 @@ export default function MasterPOLedgerDesk({ currentUser }) {
       }
       return true;
     });
-  }, [employeeClaims, selectedProjectFilter, selectedTimeFilter, selectedPMFilter, searchQuery, canViewAll, currentUserId, resolveProjectName]);
+  }, [employeeClaims, selectedProjectFilter, selectedTimeFilter, selectedPMFilter, searchQuery, canViewAll, isSiteCoordinator, currentUserId, resolveProjectName]);
 
-  // 🎯 UNIFIED METRICS: Combining Vendor POs + Non-Rejected Site Claims
+  // UNIFIED METRICS: Combining Vendor POs + Non-Rejected Site Claims
   const analyticsMetrics = useMemo(() => {
     let poSpend = 0;
     let reimbursablePO = 0;
@@ -524,6 +559,7 @@ export default function MasterPOLedgerDesk({ currentUser }) {
     let claimsSpend = 0;
     let claimsBillable = 0;
     let claimsCompany = 0;
+
     filteredClaims.forEach(c => {
       if (c.status === 'Rejected by PM') return;
       const amt = parseFloat(c.total_amount) || 0;
@@ -539,6 +575,7 @@ export default function MasterPOLedgerDesk({ currentUser }) {
     const totalOutflow = poSpend + claimsSpend;
     const totalReimbursable = reimbursablePO + claimsBillable;
     const totalCompanyCost = nonReimbursablePO + claimsCompany;
+
     const reimbursablePercentage = totalOutflow > 0 ? (totalReimbursable / totalOutflow) * 100 : 0;
     const nonReimbursablePercentage = totalOutflow > 0 ? (totalCompanyCost / totalOutflow) * 100 : 0;
 
@@ -579,13 +616,14 @@ export default function MasterPOLedgerDesk({ currentUser }) {
     return ['ALL', ...Array.from(set).sort()];
   }, [ledgerList, employeeClaims]);
 
-  // 🎯 CORPORATE REIMBURSEMENT & PO CSV EXPORT
+  // CORPORATE REIMBURSEMENT & PO CSV EXPORT
   const handleExportToExcel = () => {
     if (activeMasterTab === 'employee_claims') {
       if (!filteredClaims || filteredClaims.length === 0) {
         alert("No site expense claims to export based on current filters.");
         return;
       }
+
       const headers = [
         "Sr No",
         "Claim Number",
@@ -608,6 +646,7 @@ export default function MasterPOLedgerDesk({ currentUser }) {
         "Recovery Status",
         "Recovered Date"
       ];
+
       const csvRows = filteredClaims.map((c, idx) => {
         const isVendor = c.expense_type === 'Vendor' || String(c.emp_code || '').startsWith('VND-');
         const pName = resolveProjectName(c.project_code, c.project_name);
@@ -652,25 +691,30 @@ export default function MasterPOLedgerDesk({ currentUser }) {
       alert("No records to export based on current filters.");
       return;
     }
+
     const headers = [
       "PO Number", "ARC Reference", "PO Date", "Project Manager", "Project Code", "Project Name", "Vendor Name", 
       "Product Descriptions", "Quantities", "Duration of Contract", "Payment Terms", "Balance Due Date",
       "Base Amount", "GST Amount", "Total Amount", 
-      "Tax Invoice No", "Tax Invoice Date", 
+      "PI Uploaded By", "Tax Invoice No", "Tax Invoice Date", "Tax Invoice Uploaded By",
       "Disbursed Payment", "Remaining Balance", "Payment UTR", "Payment Date", "Current Status"
     ];
+
     const csvRows = filteredLedger.map(po => {
       const products = po.items ? po.items.map(i => i.desc).join(" | ").replace(/"/g, '""') : "N/A";
       const quantities = po.items ? po.items.map(i => i.qty).join(" | ") : "0";
       const balance = Math.max(0, (po.grand_total || 0) - (po.disbursed_amount || 0));
+      const piBy = po.pi_uploaded_by ? `${po.pi_uploaded_by} (${po.pi_uploaded_role || ''})` : '';
+      const taxBy = po.tax_invoice_uploaded_by ? `${po.tax_invoice_uploaded_by} (${po.tax_invoice_uploaded_role || ''})` : '';
       return [
         `"${po.po_number}"`, `"${po.arc_number || 'Standard PO'}"`, `"${po.generated_at}"`, `"${po.project_manager}"`, `"${po.project_code}"`, `"${(po.project_name || '').replace(/"/g, '""')}"`, `"${(po.vendor_name || '').replace(/"/g, '""')}"`,
         `"${products}"`, `"${quantities}"`, `"${po.contract_duration}"`, `"${(po.payment_terms || '').replace(/"/g, '""')}"`, `"${po.balance_due_date || ''}"`,
         `"${po.base_total}"`, `"${po.gst_amount}"`, `"${po.grand_total}"`,
-        `"${po.tax_invoice_no}"`, `"${po.tax_invoice_date}"`,
+        `"${piBy}"`, `"${po.tax_invoice_no}"`, `"${po.tax_invoice_date}"`, `"${taxBy}"`,
         `"${po.disbursed_amount}"`, `"${balance}"`, `"${po.utr_no}"`, `"${po.payment_date}"`, `"${po.status}"`
       ].join(',');
     });
+
     const csvString = [headers.join(','), ...csvRows].join('\n');
     const blob = new Blob([csvString], { type: 'text/csv;charset=utf-8;' });
     const url = window.URL.createObjectURL(blob);
@@ -685,7 +729,7 @@ export default function MasterPOLedgerDesk({ currentUser }) {
   return (
     <div className="space-y-6 relative sm:px-2 md:px-4 lg:px-0 pb-12">
       
-      {/* 🎯 IN-APP MODAL DOCUMENT VIEWER */}
+      {/* IN-APP MODAL DOCUMENT VIEWER */}
       {previewDoc && (
         <div 
           className="fixed inset-0 z-[100] bg-slate-900/80 backdrop-blur-sm flex items-center justify-center p-4 sm:p-6 animate-in fade-in duration-200"
@@ -717,11 +761,15 @@ export default function MasterPOLedgerDesk({ currentUser }) {
         </div>
       )}
 
-      {/* HEADER SECTION WITH 🎯 3-TAB NAVIGATION */}
+      {/* HEADER SECTION WITH 3-TAB NAVIGATION */}
       <div className="flex flex-col md:flex-row justify-between items-start md:items-center border-b border-slate-200 pb-5 gap-4">
         <div>
           <h1 className="text-2xl font-extrabold text-[#2c2a57] tracking-tight">Master PO & Spend Ledger</h1>
-          <p className="text-sm text-slate-500 font-medium mt-1">Audit vendor POs & ARC drawdowns, track employee/vendor site claims, and manage contract renewals.</p>
+          <p className="text-sm text-slate-500 font-medium mt-1">
+            {isSiteCoordinator
+              ? "View Purchase Orders for your raised requests and upload Proforma or Final Tax Invoices."
+              : "Audit vendor POs & ARC drawdowns, track employee/vendor site claims, and manage contract renewals."}
+          </p>
         </div>
         
         <div className="flex flex-wrap gap-2 bg-slate-100 p-1.5 rounded-xl border border-slate-200 w-full md:w-auto">
@@ -732,7 +780,8 @@ export default function MasterPOLedgerDesk({ currentUser }) {
           >
             <Wallet size={14} className="mr-1.5 inline" /> <span>Vendor POs ({filteredLedger.length})</span>
           </Button>
-          {/* 🎯 Site Expense Claims Ledger (Employee & Vendor) */}
+
+          {/* Site Expense Claims Ledger (Employee & Vendor) */}
           <Button 
             variant={activeMasterTab === 'employee_claims' ? 'primary' : 'ghost'} 
             onClick={() => setActiveMasterTab('employee_claims')} 
@@ -741,18 +790,21 @@ export default function MasterPOLedgerDesk({ currentUser }) {
             <Receipt size={14} className="mr-1.5 inline" /> 
             <span>Site Claims ({filteredClaims.length})</span>
           </Button>
-          <Button 
-            variant={activeMasterTab === 'renewals' ? 'primary' : 'ghost'} 
-            onClick={() => setActiveMasterTab('renewals')} 
-            className="text-[11px] md:text-xs py-2 px-3 flex-1 md:flex-none whitespace-nowrap"
-          >
-            <RefreshCw size={14} className="mr-1.5 inline" /> 
-            <span>Leases & Renewals {expiringContracts.length > 0 && <span className="ml-1 bg-rose-500 text-white px-1.5 py-0.5 rounded-full text-[9px]">{expiringContracts.length}</span>}</span>
-          </Button>
+
+          {!isSiteCoordinator && (
+            <Button 
+              variant={activeMasterTab === 'renewals' ? 'primary' : 'ghost'} 
+              onClick={() => setActiveMasterTab('renewals')} 
+              className="text-[11px] md:text-xs py-2 px-3 flex-1 md:flex-none whitespace-nowrap"
+            >
+              <RefreshCw size={14} className="mr-1.5 inline" /> 
+              <span>Leases & Renewals {expiringContracts.length > 0 && <span className="ml-1 bg-rose-500 text-white px-1.5 py-0.5 rounded-full text-[9px]">{expiringContracts.length}</span>}</span>
+            </Button>
+          )}
         </div>
       </div>
 
-      {/* 📊 UNIFIED PROJECT BURN ANALYTICS CARDS */}
+      {/* UNIFIED PROJECT BURN ANALYTICS CARDS */}
       <div className="grid grid-cols-1 md:grid-cols-3 gap-5">
         <Card className="p-4 flex items-center justify-between border-l-4 border-emerald-500 bg-white shadow-2xs">
           <div>
@@ -799,7 +851,7 @@ export default function MasterPOLedgerDesk({ currentUser }) {
         </Card>
       </div>
 
-      {/* 🔍 SHARED SEARCH & PROJECT / PM FILTER BAR */}
+      {/* SHARED SEARCH & PROJECT / PM FILTER BAR */}
       <div className="flex flex-col lg:flex-row items-stretch lg:items-center justify-between gap-3 bg-slate-50 p-3 rounded-xl border border-slate-200">
         <div className="flex-1 relative">
           <Search className="absolute left-3 top-2.5 text-slate-400" size={15} />
@@ -857,7 +909,7 @@ export default function MasterPOLedgerDesk({ currentUser }) {
         </div>
       </div>
 
-      {/* 🎯 TAB 2: SITE EXPENSE CLAIMS LEDGER (EMPLOYEE & VENDOR) */}
+      {/* TAB 2: SITE EXPENSE CLAIMS LEDGER (EMPLOYEE & VENDOR) */}
       {activeMasterTab === 'employee_claims' && (
         <div className="space-y-4 animate-in fade-in duration-300">
           <Card className="overflow-hidden border-slate-200 shadow-sm bg-white">
@@ -900,7 +952,6 @@ export default function MasterPOLedgerDesk({ currentUser }) {
                     filteredClaims.map((claim) => {
                       const isVendor = claim.expense_type === 'Vendor' || String(claim.emp_code || '').startsWith('VND-');
                       const pName = resolveProjectName(claim.project_code, claim.project_name);
-
                       return (
                         <tr key={claim.id} className="hover:bg-slate-50/70 transition-colors">
                           <td className="p-3.5">
@@ -913,7 +964,6 @@ export default function MasterPOLedgerDesk({ currentUser }) {
                             </div>
                             <span className="text-[10px] text-slate-400 block mt-0.5">{claim.created_at}</span>
                           </td>
-
                           <td className="p-3.5">
                             <span className="font-bold text-[#2c2a57] block">{claim.project_code}</span>
                             {pName && <span className="text-[10px] text-slate-500 block truncate max-w-[180px]">{pName}</span>}
@@ -921,7 +971,6 @@ export default function MasterPOLedgerDesk({ currentUser }) {
                               <span className="text-[9px] font-bold text-indigo-500 uppercase block mt-0.5">PM: {claim.project_manager_name}</span>
                             )}
                           </td>
-
                           <td className="p-3.5">
                             {isVendor ? (
                               <>
@@ -935,17 +984,14 @@ export default function MasterPOLedgerDesk({ currentUser }) {
                               </>
                             )}
                           </td>
-
                           <td className="p-3.5">
                             <span className="text-[10px] font-bold text-slate-700 bg-slate-100 px-2 py-0.5 rounded border border-slate-200">
                               {claim.expense_category}
                             </span>
                           </td>
-
                           <td className="p-3.5 text-right font-mono font-black text-slate-900">
                             ₹{parseFloat(claim.total_amount || 0).toLocaleString('en-IN', { minimumFractionDigits: 2 })}
                           </td>
-
                           <td className="p-3.5">
                             {claim.status === "Pending PM Approval" ? (
                               <span className="text-[10px] font-bold text-indigo-700 bg-indigo-50 px-2 py-0.5 rounded border border-indigo-200">
@@ -968,7 +1014,6 @@ export default function MasterPOLedgerDesk({ currentUser }) {
                               </div>
                             )}
                           </td>
-
                           <td className="p-3.5">
                             {claim.status === "Rejected by PM" ? (
                               <span className="text-[10px] text-slate-400 italic">Cancelled</span>
@@ -987,7 +1032,6 @@ export default function MasterPOLedgerDesk({ currentUser }) {
                               <span className="text-[10px] font-bold text-amber-600">Pending Invoicing</span>
                             )}
                           </td>
-
                           <td className="p-3.5 text-center">
                             {claim.receipt_url && (
                               <button 
@@ -1010,8 +1054,8 @@ export default function MasterPOLedgerDesk({ currentUser }) {
         </div>
       )}
 
-      {/* 🎯 TAB 3: ACTIVE CONTRACTS & RENEWALS DASHBOARD */}
-      {activeMasterTab === 'renewals' && (
+      {/* TAB 3: ACTIVE CONTRACTS & RENEWALS DASHBOARD */}
+      {activeMasterTab === 'renewals' && !isSiteCoordinator && (
         <div className="space-y-6 animate-in fade-in duration-300">
           <div className="bg-indigo-50 border border-indigo-200 p-5 rounded-xl">
             <h2 className="font-black text-indigo-900 flex items-center gap-2"><RefreshCw size={18}/> Contract Expiry Monitor</h2>
@@ -1095,7 +1139,7 @@ export default function MasterPOLedgerDesk({ currentUser }) {
         </div>
       )}
 
-      {/* 🎯 SUB-VIEW: SYSTEM PO DOCUMENT PREVIEW */}
+      {/* SUB-VIEW: SYSTEM PO DOCUMENT PREVIEW */}
       {selectedPoForView && (
         <div className="space-y-4 animate-in fade-in duration-200 pb-10">
           <div className="flex justify-between items-center bg-white p-4 rounded-xl border border-slate-200 shadow-sm">
@@ -1133,6 +1177,7 @@ export default function MasterPOLedgerDesk({ currentUser }) {
                   <p className="text-slate-600 text-xs mt-1 font-mono">Project Code: {selectedPoForView.project_code}</p>
                 </div>
               </div>
+
               <table className="w-full text-left mb-8 border-collapse">
                 <thead>
                   <tr className="bg-slate-800 text-white text-[10px] uppercase tracking-wider">
@@ -1153,6 +1198,7 @@ export default function MasterPOLedgerDesk({ currentUser }) {
                   ))}
                 </tbody>
               </table>
+
               <div className="flex justify-end mb-10">
                 <div className="w-72 space-y-2 text-xs bg-slate-50 p-4 rounded-xl border border-slate-200">
                   <div className="flex justify-between text-sm font-black text-[#2c2a57]">
@@ -1166,17 +1212,22 @@ export default function MasterPOLedgerDesk({ currentUser }) {
         </div>
       )}
 
-      {/* 🎯 TAB 1: MASTER SPEND LEDGER (VENDOR POs & ARC CALL-OFFS) */}
+      {/* TAB 1: MASTER SPEND LEDGER (VENDOR POs & ARC CALL-OFFS) */}
       {activeMasterTab === 'ledger' && !selectedPoForView && (
         <div className="animate-in fade-in duration-300">
           
-          {/* 📱 MOBILE RESPONSIVE CARDS (Hidden on larger screens) */}
+          {/* MOBILE RESPONSIVE CARDS (Hidden on larger screens) */}
           <div className="md:hidden space-y-4">
             {filteredLedger.length === 0 ? (
                <Card className="p-8 text-center text-slate-400 text-sm border-dashed border-2">No orders match your search.</Card>
             ) : (
               filteredLedger.map((po) => {
                 const isExpanded = !!expandedRows[po.po_number];
+                const isEditingPI = !!editingInvoices[po.po_number];
+                const isEditingTax = !!editingTaxInvoices[po.po_number];
+                const piForm = invoiceForms[po.po_number] || {};
+                const taxForm = taxInvoiceForms[po.po_number] || {};
+
                 const total = po.grand_total || 0;
                 const paid = po.disbursed_amount || 0;
                 const pending = Math.max(0, total - paid);
@@ -1263,7 +1314,7 @@ export default function MasterPOLedgerDesk({ currentUser }) {
                            </div>
                         )}
 
-                        {/* 🎯 RECURRING CONTRACT SUMMARY (Mobile) */}
+                        {/* RECURRING CONTRACT SUMMARY (Mobile) */}
                         {po.is_recurring && po.status !== 'Contract Terminated & Closed' && (() => {
                           const metrics = getLeaseMetrics(po);
                           return (
@@ -1276,7 +1327,6 @@ export default function MasterPOLedgerDesk({ currentUser }) {
                                 <span className="font-bold text-purple-600 uppercase">Time Remaining</span>
                                 <span className="font-black text-purple-900">{metrics?.monthsLeft || 0} Mos</span>
                               </div>
-                              
                               <div className="flex justify-between items-center text-xs border-t border-purple-100 pt-2">
                                 <span className="font-bold text-indigo-600 uppercase">Total Contract Tenure</span>
                                 <span className="font-black text-indigo-900">{po.contract_duration || 'N/A'} Mos</span>
@@ -1285,7 +1335,6 @@ export default function MasterPOLedgerDesk({ currentUser }) {
                                 <span className="font-bold text-emerald-600 uppercase">Paid Till Now</span>
                                 <span className="font-mono font-black text-emerald-700">₹{paid.toLocaleString('en-IN')}</span>
                               </div>
-                              
                               <div className="border-t border-purple-200 pt-3 flex justify-between items-center">
                                 <div className="flex flex-col">
                                   <span className="text-[9px] font-bold text-slate-500 uppercase">Billing Cycle</span>
@@ -1293,7 +1342,6 @@ export default function MasterPOLedgerDesk({ currentUser }) {
                                     {editingBillingDate[po.po_number] ? 'Edit:' : `Every ${po.billing_trigger_date}th`}
                                   </span>
                                 </div>
-                                
                                 {editingBillingDate[po.po_number] ? (
                                    <div className="flex items-center gap-1.5">
                                      <input 
@@ -1323,36 +1371,101 @@ export default function MasterPOLedgerDesk({ currentUser }) {
                           );
                         })()}
 
-                        <div className="bg-slate-50 p-3 rounded-xl border border-slate-200 space-y-2">
-                           <span className="text-[10px] font-black uppercase text-slate-500 tracking-wider">Documents</span>
-                           <div className="flex flex-col gap-2">
-                              {po.signed_po_url ? (
-                                <button type="button" onClick={() => handlePreviewFile(po.signed_po_url, `Signed PO: ${po.po_number}`)} className="text-[10px] font-bold text-indigo-700 bg-white border border-indigo-200 px-3 py-2 rounded-lg hover:bg-indigo-50 flex justify-between items-center cursor-pointer">
-                                  <span>✍️ Signed PO</span><ExternalLink size={12}/>
+                        {/* MOBILE DOCUMENTS & INVOICE UPLOADERS */}
+                        <div className="bg-slate-50 p-3 rounded-xl border border-slate-200 space-y-2.5">
+                          <span className="text-[10px] font-black uppercase text-slate-500 tracking-wider">Documents & Invoices</span>
+                          <div className="flex flex-col gap-2">
+                            {/* PO Document (View Only on Mobile; Signed PO remains Purchase-only) */}
+                            {po.signed_po_url ? (
+                              <button type="button" onClick={() => handlePreviewFile(po.signed_po_url, `Signed PO: ${po.po_number}`)} className="text-[10px] font-bold text-indigo-700 bg-white border border-indigo-200 px-3 py-2 rounded-lg hover:bg-indigo-50 flex justify-between items-center cursor-pointer">
+                                <span>Signed PO</span><ExternalLink size={12}/>
+                              </button>
+                            ) : (
+                              <button type="button" onClick={() => openPoDocumentSection(po)} className="text-[10px] font-bold text-slate-700 bg-white border border-slate-200 px-3 py-2 rounded-lg hover:bg-slate-100 flex justify-between items-center cursor-pointer">
+                                <span>View System PO</span><ExternalLink size={12}/>
+                              </button>
+                            )}
+
+                            {/* Mobile PI View / Upload */}
+                            {isEditingPI && canUploadInvoices ? (
+                              <div className="border border-amber-300 bg-white p-2.5 rounded-xl space-y-2">
+                                <div className="flex justify-between items-center">
+                                  <span className="text-[9px] font-black uppercase text-amber-600">Upload Proforma Inv</span>
+                                  <button type="button" onClick={() => toggleEditInvoice(po.po_number)} className="text-slate-400 hover:text-rose-500"><X size={12} /></button>
+                                </div>
+                                <div className="grid grid-cols-2 gap-2">
+                                  <input type="text" value={piForm.invoice_no || ''} onChange={(e) => handleInputChange(po.po_number, 'invoice_no', e.target.value)} placeholder="Inv No." className="bg-slate-50 border border-slate-200 rounded px-2 py-1 text-[10px] outline-none" />
+                                  <input type="text" value={piForm.invoice_date || ''} onChange={(e) => handleInputChange(po.po_number, 'invoice_date', e.target.value)} placeholder="DD-MM-YYYY" className="bg-slate-50 border border-slate-200 rounded px-2 py-1 text-[10px] outline-none" />
+                                </div>
+                                <input type="text" value={piForm.payment_terms || ''} onChange={(e) => handleInputChange(po.po_number, 'payment_terms', e.target.value)} placeholder="Payment Terms" className="w-full bg-slate-50 border border-slate-200 rounded px-2 py-1 text-[10px] outline-none" />
+                                <div className="flex items-center justify-between pt-1">
+                                  <label className="cursor-pointer text-[9px] font-bold text-amber-700 bg-amber-50 px-2 py-1 rounded flex items-center">
+                                    <input type="file" accept=".pdf,.png,.jpg,.jpeg" onChange={(e) => handleFileChange(po.po_number, e)} className="hidden" />
+                                    <UploadCloud size={10} className="mr-1"/> {piForm.file ? piForm.file.name.slice(0, 14) : "Attach PI"}
+                                  </label>
+                                  <button type="button" onClick={() => handleSaveInvoiceDetails(po.po_number)} className="bg-amber-500 text-white font-bold text-[9px] px-3 py-1 rounded">Submit</button>
+                                </div>
+                              </div>
+                            ) : po.proforma_invoice_url ? (
+                              <div className="bg-white border border-amber-200 px-3 py-2 rounded-lg flex justify-between items-center">
+                                <div>
+                                  <span className="text-[10px] font-bold text-amber-700 block">PI {po.invoice_no ? `(${po.invoice_no})` : ''}</span>
+                                  {po.pi_uploaded_by && (
+                                    <span className="text-[9px] text-slate-400">by {po.pi_uploaded_by} ({po.pi_uploaded_role || 'Staff'})</span>
+                                  )}
+                                </div>
+                                <button type="button" onClick={() => handlePreviewFile(po.proforma_invoice_url, `Proforma Invoice: ${po.invoice_no || po.po_number}`)} className="text-[10px] font-black text-amber-700 flex items-center gap-1">
+                                  View <ExternalLink size={11}/>
                                 </button>
-                              ) : (
-                                <button type="button" onClick={() => openPoDocumentSection(po)} className="text-[10px] font-bold text-slate-700 bg-white border border-slate-200 px-3 py-2 rounded-lg hover:bg-slate-100 flex justify-between items-center cursor-pointer">
-                                  <span>📄 View System PO</span><ExternalLink size={12}/>
+                              </div>
+                            ) : canUploadInvoices ? (
+                              <button type="button" onClick={() => toggleEditInvoice(po.po_number)} className="text-[10px] font-bold text-amber-700 bg-white border border-dashed border-amber-300 px-3 py-2 rounded-lg text-left">
+                                + Upload Proforma Invoice (PI)
+                              </button>
+                            ) : null}
+
+                            {/* Mobile Tax Invoice View / Upload */}
+                            {isEditingTax && canUploadInvoices ? (
+                              <div className="border border-emerald-300 bg-white p-2.5 rounded-xl space-y-2">
+                                <div className="flex justify-between items-center">
+                                  <span className="text-[9px] font-black uppercase text-emerald-600">Upload Tax Invoice</span>
+                                  <button type="button" onClick={() => toggleEditTaxInvoice(po.po_number)} className="text-slate-400 hover:text-rose-500"><X size={12} /></button>
+                                </div>
+                                <div className="grid grid-cols-2 gap-2">
+                                  <input type="text" value={taxForm.tax_invoice_no || ''} onChange={(e) => handleTaxInputChange(po.po_number, 'tax_invoice_no', e.target.value)} placeholder="Tax Inv No." className="bg-slate-50 border border-slate-200 rounded px-2 py-1 text-[10px] outline-none" />
+                                  <input type="text" value={taxForm.tax_invoice_date || ''} onChange={(e) => handleTaxInputChange(po.po_number, 'tax_invoice_date', e.target.value)} placeholder="DD-MM-YYYY" className="bg-slate-50 border border-slate-200 rounded px-2 py-1 text-[10px] outline-none" />
+                                </div>
+                                <div className="flex items-center justify-between pt-1">
+                                  <label className="cursor-pointer text-[9px] font-bold text-emerald-700 bg-emerald-50 px-2 py-1 rounded flex items-center">
+                                    <input type="file" accept=".pdf,.png,.jpg,.jpeg" onChange={(e) => handleTaxFileChange(po.po_number, e)} className="hidden" />
+                                    <UploadCloud size={10} className="mr-1"/> {taxForm.file ? taxForm.file.name.slice(0, 14) : "Attach Tax Inv"}
+                                  </label>
+                                  <button type="button" onClick={() => handleSaveTaxInvoiceDetails(po.po_number)} className="bg-[#0b9c54] text-white font-bold text-[9px] px-3 py-1 rounded">Submit</button>
+                                </div>
+                              </div>
+                            ) : po.tax_invoice_url ? (
+                              <div className="bg-white border border-emerald-200 px-3 py-2 rounded-lg flex justify-between items-center">
+                                <div>
+                                  <span className="text-[10px] font-bold text-emerald-700 block">Tax Inv {po.tax_invoice_no ? `(${po.tax_invoice_no})` : ''}</span>
+                                  {po.tax_invoice_uploaded_by && (
+                                    <span className="text-[9px] text-slate-400">by {po.tax_invoice_uploaded_by} ({po.tax_invoice_uploaded_role || 'Staff'})</span>
+                                  )}
+                                </div>
+                                <button type="button" onClick={() => handlePreviewFile(po.tax_invoice_url, `Tax Invoice: ${po.tax_invoice_no || po.po_number}`)} className="text-[10px] font-black text-emerald-700 flex items-center gap-1">
+                                  View <ExternalLink size={11}/>
                                 </button>
-                              )}
-                              {po.proforma_invoice_url && (
-                                <button type="button" onClick={() => handlePreviewFile(po.proforma_invoice_url, `Proforma Invoice: ${po.invoice_no || po.po_number}`)} className="text-[10px] font-bold text-amber-700 bg-white border border-amber-200 px-3 py-2 rounded-lg hover:bg-amber-50 flex justify-between items-center cursor-pointer">
-                                  <span>📄 PI {po.invoice_no ? `(${po.invoice_no})` : ''}</span><ExternalLink size={12}/>
-                                </button>
-                              )}
-                              {po.tax_invoice_url && (
-                                <button type="button" onClick={() => handlePreviewFile(po.tax_invoice_url, `Tax Invoice: ${po.tax_invoice_no || po.po_number}`)} className="text-[10px] font-bold text-emerald-700 bg-white border border-emerald-200 px-3 py-2 rounded-lg hover:bg-emerald-50 flex justify-between items-center cursor-pointer">
-                                  <span>🧾 Tax Inv {po.tax_invoice_no ? `(${po.tax_invoice_no})` : ''}</span><ExternalLink size={12}/>
-                                </button>
-                              )}
-                           </div>
+                              </div>
+                            ) : canUploadInvoices ? (
+                              <button type="button" onClick={() => toggleEditTaxInvoice(po.po_number)} className="text-[10px] font-bold text-emerald-700 bg-white border border-dashed border-emerald-300 px-3 py-2 rounded-lg text-left">
+                                + Upload Final Tax Invoice
+                              </button>
+                            ) : null}
+                          </div>
                         </div>
 
                         <div className="space-y-2">
                           <span className="text-[10px] font-black uppercase text-slate-500 tracking-wider flex justify-between items-center">
                             Ordered Items
-                            
-                            {/* EARLY CLOSE BUTTON MOBILE */}
                             {isManagerOrDirector && ['VEHICLE', 'ACCOMMODATION', 'SUBSCRIPTION'].includes(po.category) && po.status !== 'Contract Terminated & Closed' && (
                               <button 
                                 onClick={() => handleTruncatePO(po.po_number)}
@@ -1398,7 +1511,7 @@ export default function MasterPOLedgerDesk({ currentUser }) {
             )}
           </div>
 
-          {/* 💻 DESKTOP RESPONSIVE TABLE (Hidden on Mobile) */}
+          {/* DESKTOP RESPONSIVE TABLE (Hidden on Mobile) */}
           <Card className="hidden md:block overflow-hidden border-slate-200 shadow-sm bg-white">
             <div className="overflow-x-auto custom-scrollbar">
               <table className="w-full text-left border-collapse min-w-[1200px]">
@@ -1409,7 +1522,7 @@ export default function MasterPOLedgerDesk({ currentUser }) {
                     <th className="p-4 w-48">Project</th>
                     <th className="p-4 w-52">Vendor</th>
                     <th className="p-4 w-56">Financials & Clause</th>
-                    <th className="p-4 w-[380px]">Documents</th>
+                    <th className="p-4 w-[390px]">Documents</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100 text-xs text-slate-700">
@@ -1533,7 +1646,7 @@ export default function MasterPOLedgerDesk({ currentUser }) {
                             <td className="p-3 bg-slate-50/50 border-l border-slate-200 align-top">
                               <div className="flex flex-col gap-2 relative">
                                 
-                                {/* 1. Signed PO */}
+                                {/* 1. Signed PO — STRICTLY LOCKED TO PURCHASE EXECUTIVE */}
                                 {isEditingPO && isPurchaseExecutive ? (
                                   <div className="border border-indigo-300 bg-white p-2.5 rounded-xl shadow-md space-y-2 z-10">
                                     <div className="flex justify-between items-center mb-1">
@@ -1562,76 +1675,90 @@ export default function MasterPOLedgerDesk({ currentUser }) {
                                   </div>
                                 )}
 
-                                {/* 2. Proforma Invoice (PI) */}
-                                {isEditingPI && isPurchaseExecutive ? (
+                                {/* 2. Proforma Invoice (PI) — UNLOCKED FOR PURCHASE EXEC & SITE COORDINATOR */}
+                                {isEditingPI && canUploadInvoices ? (
                                   <div className="border border-amber-300 bg-white p-2.5 rounded-xl shadow-md space-y-2 z-10">
                                     <div className="flex justify-between items-center mb-1">
                                       <span className="text-[9px] font-black uppercase text-amber-600">Upload Proforma / ARC Inv</span>
                                       <button onClick={() => toggleEditInvoice(po.po_number)} className="text-slate-400 hover:text-rose-500 cursor-pointer"><X size={12} /></button>
                                     </div>
                                     <div className="flex gap-2">
-                                      <input type="text" value={piForm.invoice_no} onChange={(e) => handleInputChange(po.po_number, 'invoice_no', e.target.value)} placeholder="Inv No." className="bg-slate-50 border border-slate-200 rounded px-2 py-1 text-[10px] w-1/2 outline-none" />
-                                      <input type="text" value={piForm.invoice_date} onChange={(e) => handleInputChange(po.po_number, 'invoice_date', e.target.value)} placeholder="DD-MM-YYYY" className="bg-slate-50 border border-slate-200 rounded px-2 py-1 text-[10px] w-1/2 outline-none" />
+                                      <input type="text" value={piForm.invoice_no || ''} onChange={(e) => handleInputChange(po.po_number, 'invoice_no', e.target.value)} placeholder="Inv No." className="bg-slate-50 border border-slate-200 rounded px-2 py-1 text-[10px] w-1/2 outline-none" />
+                                      <input type="text" value={piForm.invoice_date || ''} onChange={(e) => handleInputChange(po.po_number, 'invoice_date', e.target.value)} placeholder="DD-MM-YYYY" className="bg-slate-50 border border-slate-200 rounded px-2 py-1 text-[10px] w-1/2 outline-none" />
                                     </div>
                                     <div className="flex gap-2 mt-1">
-                                      <input type="text" value={piForm.payment_terms} onChange={(e) => handleInputChange(po.po_number, 'payment_terms', e.target.value)} placeholder="Payment Terms" className="w-full bg-slate-50 border border-slate-200 rounded px-2 py-1 text-[10px] outline-none" />
+                                      <input type="text" value={piForm.payment_terms || ''} onChange={(e) => handleInputChange(po.po_number, 'payment_terms', e.target.value)} placeholder="Payment Terms" className="w-full bg-slate-50 border border-slate-200 rounded px-2 py-1 text-[10px] outline-none" />
                                     </div>
                                     <div className="flex items-center justify-between mt-1 pt-2 border-t border-slate-100">
                                       <label className="cursor-pointer text-[9px] font-bold text-amber-700 bg-amber-50 px-2 py-1 rounded hover:bg-amber-100 flex items-center">
-                                        <input type="file" accept=".pdf,.png,.jpg" onChange={(e) => handleFileChange(po.po_number, e)} className="hidden" />
-                                        <UploadCloud size={10} className="mr-1"/> Attach Inv
+                                        <input type="file" accept=".pdf,.png,.jpg,.jpeg" onChange={(e) => handleFileChange(po.po_number, e)} className="hidden" />
+                                        <UploadCloud size={10} className="mr-1"/> {piForm.file ? piForm.file.name.slice(0, 14) : "Attach Inv"}
                                       </label>
                                       <button onClick={() => handleSaveInvoiceDetails(po.po_number)} className="bg-amber-500 hover:bg-amber-600 text-white font-bold text-[9px] px-4 py-1.5 rounded cursor-pointer">Submit</button>
                                     </div>
                                   </div>
                                 ) : (
-                                  <div className="flex justify-between items-center bg-white border border-slate-200 px-2.5 py-1.5 rounded-lg shadow-3xs group">
-                                    <span className="text-[10px] font-bold text-slate-600 flex items-center gap-1.5"><FileText size={12} className="text-amber-500"/> Proforma / ARC Inv</span>
-                                    {po.proforma_invoice_url ? (
-                                      <div className="flex items-center gap-1.5">
-                                        <button type="button" onClick={() => handlePreviewFile(po.proforma_invoice_url, `Invoice: ${po.invoice_no || po.po_number}`)} className="text-[10px] font-black text-amber-600 hover:underline px-2 py-0.5 bg-amber-50 rounded cursor-pointer">View PI</button>
-                                        {isPurchaseExecutive && (
-                                          <button type="button" onClick={() => handleDeleteInvoiceFile(po.po_number)} className="text-slate-300 hover:text-rose-500 p-0.5 opacity-0 group-hover:opacity-100 transition-opacity cursor-pointer"><Trash2 size={12}/></button>
-                                        )}
+                                  <div className="bg-white border border-slate-200 px-2.5 py-1.5 rounded-lg shadow-3xs group">
+                                    <div className="flex justify-between items-center">
+                                      <span className="text-[10px] font-bold text-slate-600 flex items-center gap-1.5"><FileText size={12} className="text-amber-500"/> Proforma / ARC Inv</span>
+                                      {po.proforma_invoice_url ? (
+                                        <div className="flex items-center gap-1.5">
+                                          <button type="button" onClick={() => handlePreviewFile(po.proforma_invoice_url, `Invoice: ${po.invoice_no || po.po_number}`)} className="text-[10px] font-black text-amber-600 hover:underline px-2 py-0.5 bg-amber-50 rounded cursor-pointer">View PI</button>
+                                          {isPurchaseExecutive && (
+                                            <button type="button" onClick={() => handleDeleteInvoiceFile(po.po_number)} className="text-slate-300 hover:text-rose-500 p-0.5 opacity-0 group-hover:opacity-100 transition-opacity cursor-pointer"><Trash2 size={12}/></button>
+                                          )}
+                                        </div>
+                                      ) : (
+                                        canUploadInvoices ? (
+                                          <button type="button" onClick={() => toggleEditInvoice(po.po_number)} className="text-[9px] font-bold text-slate-400 hover:text-amber-600 border border-dashed border-slate-300 rounded px-1.5 py-0.5 bg-slate-50 cursor-pointer">+ Add Inv</button>
+                                        ) : <span className="text-[9px] text-slate-400 italic">Not Uploaded</span>
+                                      )}
+                                    </div>
+                                    {po.proforma_invoice_url && po.pi_uploaded_by && (
+                                      <div className="text-[9px] text-slate-400 font-medium mt-0.5 pl-4">
+                                        Uploaded by <span className="font-bold text-slate-600">{po.pi_uploaded_by}</span> ({po.pi_uploaded_role || 'Staff'})
                                       </div>
-                                    ) : (
-                                      isPurchaseExecutive ? (
-                                        <button type="button" onClick={() => toggleEditInvoice(po.po_number)} className="text-[9px] font-bold text-slate-400 hover:text-amber-600 border border-dashed border-slate-300 rounded px-1.5 py-0.5 bg-slate-50 cursor-pointer">+ Add Inv</button>
-                                      ) : <span className="text-[9px] text-slate-400 italic">Not Uploaded</span>
                                     )}
                                   </div>
                                 )}
 
-                                {/* 3. Final Tax Invoice */}
-                                {isEditingTax && isPurchaseExecutive ? (
+                                {/* 3. Final Tax Invoice — UNLOCKED FOR PURCHASE EXEC & SITE COORDINATOR */}
+                                {isEditingTax && canUploadInvoices ? (
                                   <div className="border border-emerald-300 bg-white p-2.5 rounded-xl shadow-md space-y-2 z-10">
                                     <div className="flex justify-between items-center mb-1">
                                       <span className="text-[9px] font-black uppercase text-emerald-600">Upload Final Tax Invoice</span>
                                       <button type="button" onClick={() => toggleEditTaxInvoice(po.po_number)} className="text-slate-400 hover:text-rose-500 cursor-pointer"><X size={12} /></button>
                                     </div>
                                     <div className="flex gap-2">
-                                      <input type="text" value={taxForm.tax_invoice_no} onChange={(e) => handleTaxInputChange(po.po_number, 'tax_invoice_no', e.target.value)} placeholder="Tax Inv No." className="bg-slate-50 border border-slate-200 rounded px-2 py-1 text-[10px] w-1/2 outline-none" />
-                                      <input type="text" value={taxForm.tax_invoice_date} onChange={(e) => handleTaxInputChange(po.po_number, 'tax_invoice_date', e.target.value)} placeholder="DD-MM-YYYY" className="bg-slate-50 border border-slate-200 rounded px-2 py-1 text-[10px] w-1/2 outline-none" />
+                                      <input type="text" value={taxForm.tax_invoice_no || ''} onChange={(e) => handleTaxInputChange(po.po_number, 'tax_invoice_no', e.target.value)} placeholder="Tax Inv No." className="bg-slate-50 border border-slate-200 rounded px-2 py-1 text-[10px] w-1/2 outline-none" />
+                                      <input type="text" value={taxForm.tax_invoice_date || ''} onChange={(e) => handleTaxInputChange(po.po_number, 'tax_invoice_date', e.target.value)} placeholder="DD-MM-YYYY" className="bg-slate-50 border border-slate-200 rounded px-2 py-1 text-[10px] w-1/2 outline-none" />
                                     </div>
                                     <div className="flex items-center justify-between mt-1 pt-1 border-t border-slate-100">
                                       <label className="cursor-pointer text-[9px] font-bold text-emerald-700 bg-emerald-50 px-2 py-1 rounded hover:bg-emerald-100 flex items-center">
-                                        <input type="file" accept=".pdf,.png,.jpg" onChange={(e) => handleTaxFileChange(po.po_number, e)} className="hidden" />
-                                        <UploadCloud size={10} className="mr-1"/> Attach Tax Inv
+                                        <input type="file" accept=".pdf,.png,.jpg,.jpeg" onChange={(e) => handleTaxFileChange(po.po_number, e)} className="hidden" />
+                                        <UploadCloud size={10} className="mr-1"/> {taxForm.file ? taxForm.file.name.slice(0, 14) : "Attach Tax Inv"}
                                       </label>
                                       <button type="button" onClick={() => handleSaveTaxInvoiceDetails(po.po_number)} className="bg-[#0b9c54] text-white font-bold text-[9px] px-4 py-1.5 rounded cursor-pointer">Submit</button>
                                     </div>
                                   </div>
                                 ) : (
-                                  <div className="flex justify-between items-center bg-white border border-slate-200 px-2.5 py-1.5 rounded-lg shadow-3xs group">
-                                    <span className="text-[10px] font-bold text-slate-600 flex items-center gap-1.5"><FileText size={12} className="text-[#0b9c54]"/> Final Tax Invoice</span>
-                                    {po.tax_invoice_url ? (
-                                      <button type="button" onClick={() => handlePreviewFile(po.tax_invoice_url, `Tax Invoice: ${po.tax_invoice_no || po.po_number}`)} className="text-[10px] font-black text-emerald-700 hover:underline px-2 py-0.5 bg-emerald-50 rounded flex items-center gap-1 cursor-pointer">
-                                        View
-                                      </button>
-                                    ) : (
-                                      isPurchaseExecutive ? (
-                                        <button type="button" onClick={() => toggleEditTaxInvoice(po.po_number)} className="text-[9px] font-bold text-slate-400 hover:text-emerald-600 border border-dashed border-slate-300 rounded px-1.5 py-0.5 bg-slate-50 cursor-pointer">+ Add Tax Inv</button>
-                                      ) : <span className="text-[9px] text-slate-400 italic">Not Uploaded</span>
+                                  <div className="bg-white border border-slate-200 px-2.5 py-1.5 rounded-lg shadow-3xs group">
+                                    <div className="flex justify-between items-center">
+                                      <span className="text-[10px] font-bold text-slate-600 flex items-center gap-1.5"><FileText size={12} className="text-[#0b9c54]"/> Final Tax Invoice</span>
+                                      {po.tax_invoice_url ? (
+                                        <button type="button" onClick={() => handlePreviewFile(po.tax_invoice_url, `Tax Invoice: ${po.tax_invoice_no || po.po_number}`)} className="text-[10px] font-black text-emerald-700 hover:underline px-2 py-0.5 bg-emerald-50 rounded flex items-center gap-1 cursor-pointer">
+                                          View
+                                        </button>
+                                      ) : (
+                                        canUploadInvoices ? (
+                                          <button type="button" onClick={() => toggleEditTaxInvoice(po.po_number)} className="text-[9px] font-bold text-slate-400 hover:text-emerald-600 border border-dashed border-slate-300 rounded px-1.5 py-0.5 bg-slate-50 cursor-pointer">+ Add Tax Inv</button>
+                                        ) : <span className="text-[9px] text-slate-400 italic">Not Uploaded</span>
+                                      )}
+                                    </div>
+                                    {po.tax_invoice_url && po.tax_invoice_uploaded_by && (
+                                      <div className="text-[9px] text-slate-400 font-medium mt-0.5 pl-4">
+                                        Uploaded by <span className="font-bold text-slate-600">{po.tax_invoice_uploaded_by}</span> ({po.tax_invoice_uploaded_role || 'Staff'})
+                                      </div>
                                     )}
                                   </div>
                                 )}
@@ -1640,7 +1767,7 @@ export default function MasterPOLedgerDesk({ currentUser }) {
                             </td>
                           </tr>
 
-                          {/* 🎯 EXPANDED SPLIT-PANE ROW (Desktop) */}
+                          {/* EXPANDED SPLIT-PANE ROW (Desktop) */}
                           {isExpanded && (
                             <tr className="bg-slate-50/80 border-b-2 border-slate-200">
                               <td colSpan="6" className="p-6 pl-20">
@@ -1669,7 +1796,7 @@ export default function MasterPOLedgerDesk({ currentUser }) {
                                   </div>
                                 )}
 
-                                {/* 🎯 RECURRING CONTRACT: LIVE FINANCIAL SUMMARY & BILLING CONTROLS */}
+                                {/* RECURRING CONTRACT: LIVE FINANCIAL SUMMARY & BILLING CONTROLS */}
                                 {po.is_recurring && po.status !== 'Contract Terminated & Closed' && (() => {
                                   const metrics = getLeaseMetrics(po);
                                   return (
@@ -1690,6 +1817,7 @@ export default function MasterPOLedgerDesk({ currentUser }) {
                                           <span className="text-[10px] font-bold uppercase text-indigo-600 tracking-wider">Contract Tenure</span>
                                           <span className="font-black text-indigo-900 text-lg">{po.contract_duration || 'N/A'} Mos</span>
                                         </div>
+
                                         <div className="flex flex-col border-l border-purple-200 pl-6">
                                           <span className="text-[10px] font-bold uppercase text-emerald-600 tracking-wider">Total Paid Till Now</span>
                                           <span className="font-mono font-black text-emerald-700 text-lg">₹{paid.toLocaleString('en-IN')}</span>
